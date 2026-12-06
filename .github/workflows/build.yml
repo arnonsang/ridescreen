@@ -104,17 +104,17 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           mkdir -p dist
           # Phone APK first; the in-app updater also skips any asset with "wear" in its name.
-          cp "$(find app/build/outputs/apk/github/release -name '*.apk' | head -1)" "dist/RideScreen-AA-$TAG.apk"
+          cp "$(find app/build/outputs/apk/github/release -name '*.apk' | head -1)" "dist/RideScreen-368-$TAG.apk"
           # Optional Wear OS companion (install on the watch, not the phone).
           W="$(find wear/build/outputs/apk/github/release -name '*.apk' | head -1)"
-          [ -n "$W" ] && cp "$W" "dist/RideScreen-AA-$TAG-WearOS-reloj.apk"
+          [ -n "$W" ] && cp "$W" "dist/RideScreen-368-$TAG-WearOS-reloj.apk"
       - name: Create release
         if: steps.rel.outputs.tag != ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.rel.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: RideScreen AA ${{ steps.rel.outputs.tag }}
+          name: RideScreen 368 ${{ steps.rel.outputs.tag }}
           body_path: .github/release-notes.md
           files: dist/*.apk
           prerelease: false
@@ -132,10 +132,10 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
           mkdir -p predist
-          cp "$(find app/build/outputs/apk/github/release -name '*.apk' | head -1)" "predist/RideScreen-AA-${TAG}.apk"
+          cp "$(find app/build/outputs/apk/github/release -name '*.apk' | head -1)" "predist/RideScreen-368-${TAG}.apk"
           # Watch APK too (the pre-release page is the only place a tester without a GitHub login can get it).
           W="$(find wear/build/outputs/apk/github/release -name '*.apk' | head -1)"
-          [ -n "$W" ] && cp "$W" "predist/RideScreen-AA-${TAG}-WearOS-reloj.apk"
+          [ -n "$W" ] && cp "$W" "predist/RideScreen-368-${TAG}-WearOS-reloj.apk"
       - name: Create test pre-release
         if: steps.pre.outputs.tag != ''
         uses: softprops/action-gh-release@v2
@@ -158,14 +158,14 @@ jobs:
         run: |
           mkdir -p test-apk
           cp "$(find app/build/outputs/apk/github/release -name '*.apk' | head -1)" \
-            "test-apk/RideScreen-AA-${{ github.ref_name == 'main' && 'main' || 'test' }}-${{ github.run_number }}.apk"
+            "test-apk/RideScreen-368-${{ github.ref_name == 'main' && 'main' || 'test' }}-${{ github.run_number }}.apk"
       - uses: actions/upload-artifact@v4
         with:
-          name: RideScreen-AA-${{ github.ref_name == 'main' && 'main' || 'test' }}-${{ github.run_number }}
+          name: RideScreen-368-${{ github.ref_name == 'main' && 'main' || 'test' }}-${{ github.run_number }}
           path: test-apk/*.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: RideScreen-AA-WearOS-${{ github.ref_name == 'main' && 'main' || 'test' }}-${{ github.run_number }}
+          name: RideScreen-368-WearOS-${{ github.ref_name == 'main' && 'main' || 'test' }}-${{ github.run_number }}
           path: wear/build/outputs/apk/github/release/*.apk
       # Google Play bundles (applicationId io.github.mgb1982.ridescreen). Not uploadable yet: Play
       # rejects debug-signed bundles — a real upload key comes with the Play Console setup.

@@ -504,7 +504,7 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT < 37) return true
         if (ContextCompat.checkSelfPermission(this, PERM_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED) return true
         if (localNetAsked) {
-            log("→ local network access NOT allowed — the dash will not answer (Settings → Apps → RideScreen AA → Permissions → Nearby devices)")
+            log("→ local network access NOT allowed — the dash will not answer (Settings → Apps → RideScreen 368 → Permissions → Nearby devices)")
             return true
         }
         localNetAsked = true
@@ -2751,7 +2751,7 @@ class MainActivity : AppCompatActivity() {
 
             val send = Intent(if (uris.size > 1) Intent.ACTION_SEND_MULTIPLE else Intent.ACTION_SEND).apply {
                 type = if (uris.size > 1) "*/*" else "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, "RideScreen AA log $stamp")
+                putExtra(Intent.EXTRA_SUBJECT, "RideScreen 368 log $stamp")
                 if (uris.size > 1) putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
                 else putExtra(Intent.EXTRA_STREAM, uris[0])
                 // Some apps (Claude among them) only read the shared file through ClipData; without it

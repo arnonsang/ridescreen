@@ -1939,7 +1939,8 @@ class GpxDashUi(
             }
         }
 
-        GpxSession.setTouchTarget(root)
+        // Only the bike-projected dash owns touch: a phone preview must not steal it.
+        if (projected) GpxSession.setTouchTarget(root)
 
         // Handlebar / Controls pad → same ButtonMap actions as AA (knob = focus, Select = OK).
         if (projected) {
@@ -2880,7 +2881,7 @@ class GpxDashUi(
             dash?.onDestroy()
         } catch (_: Exception) {}
         dash = null
-        GpxSession.clearTouchTarget()
+        if (projected) GpxSession.clearTouchTarget()
         // End map-side auto-log unless AA is still streaming (shared recorder stays up then).
         TripAutoLog.setMapUiLive(context, false)
     }

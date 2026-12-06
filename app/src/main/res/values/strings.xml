@@ -237,6 +237,7 @@
     <string name="hud_start_android_auto_and_connect_to_your_bike_to_s">Start Android Auto and connect to your bike to see the dash here.\n\nOr tap Map for a phone preview without the bike.</string>
     <string name="hud_str">✕</string>
     <string name="hud_dash_view">Dash view</string>
+    <string name="hud_mirror_title">Dash view · live — touch to control</string>
     <string name="hud_hub">Hub</string>
     <string name="hud_str_2">🌗</string>
     <string name="hud_str_3">⛶</string>
@@ -643,4 +644,18 @@
     <string name="widget_connect_no_bike">No saved bike yet — connect once from the app first</string>
     <string name="widget_connect_already">Already connected</string>
     <string name="widget_connect_cancelled">Connection cancelled</string>
+    <string name="setupnav_start">Get started</string>
+    <string name="setupnav_screen">Screen</string>
+    <string name="setupnav_riding">Riding</string>
+    <string name="setupnav_buttons">Buttons</string>
+    <string name="setupnav_bluetooth">Bluetooth</string>
+    <string name="setupnav_startup">Startup</string>
+    <string name="setupnav_battery">Battery</string>
+    <string name="setupnav_bike">Bike profile</string>
+    <string name="setupnav_clock">Clock</string>
+    <string name="setupnav_logs">Wi‑Fi &amp; logs</string>
+    <string name="setupnav_bikes">Supported bikes</string>
+    <string name="setupnav_advanced">Advanced</string>
+    <string name="setupnav_adv_show">Advanced ▾  bike profile, clock lab, Wi‑Fi &amp; logs</string>
+    <string name="setupnav_adv_hide">Advanced ▴  hide expert settings</string>
 </resources>

@@ -509,6 +509,7 @@ class VideoPipeline(
             }
             pres.show()
             presentation = pres
+            ownDash = this
             // Screen + FGS wake so phone sleep / background doesn't stall VirtualDisplay.
             AppHttp.ensureCellularUplink()
             AndroidAutoService.setGpxScreenWake(context, true)
@@ -690,6 +691,11 @@ class VideoPipeline(
     fun canvasSize(): Pair<Int, Int>? = if (encoderW > 0 && encoderH > 0) encoderW to encoderH else null
     val compositing: Boolean get() = aaCompositor != null
 
+    /** The ride-screen Presentation window shown on the bike (phone mirror source), or null. */
+    fun dashWindow(): android.view.Window? = presentation?.window
+    /** Size of the ride-screen canvas sent to the bike. */
+    fun dashSize(): Pair<Int, Int> = width to height
+
     /** Called by the data socket on each REQ_RV_DATA_NEXT(114). Returns one access unit. */
     fun pollFrame(timeoutMs: Long): ByteArray? =
         try { frameQueue.pollFirst(timeoutMs, TimeUnit.MILLISECONDS) } catch (e: InterruptedException) { null }
@@ -796,6 +802,7 @@ class VideoPipeline(
         }
         try { gpxVoice?.shutdown() } catch (_: Exception) {}
         gpxVoice = null
+        if (ownDash === this) ownDash = null
         main.post {
             try { gpxDashUi?.release() } catch (_: Exception) {}
             gpxDashUi = null
@@ -814,6 +821,9 @@ class VideoPipeline(
     }
 
     companion object {
+        /** The pipeline currently projecting the ride screen (map / custom screens) to the bike. */
+        @Volatile var ownDash: VideoPipeline? = null
+
         /**
          * Logical width (dp) we render the own-content dash at, regardless of the bike's pixel
          * resolution. Smaller = bigger chrome. 900dp keeps HUD controls readable without the FAB /

@@ -18,6 +18,16 @@
         android:layout_height="match_parent"
         android:visibility="gone" />
 
+    <!-- Live mirror of the ride screen on the bike (map / custom screens); touch goes to the dash -->
+    <ImageView
+        android:id="@+id/hud_mirror"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_gravity="center"
+        android:contentDescription="@string/hud_dash_view"
+        android:scaleType="fitCenter"
+        android:visibility="gone" />
+
     <!-- Shown when Android Auto isn't live yet and no Map preview -->
     <TextView
         android:id="@+id/hud_hint"

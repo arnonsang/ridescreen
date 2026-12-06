@@ -7,6 +7,12 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.os.Handler
+import android.os.Looper
+import android.view.PixelCopy
+import android.widget.ImageView
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.LayoutInflater
@@ -49,6 +55,32 @@ class HudViewActivity : AppCompatActivity() {
     private var boundSessionKey: String? = null
     private lateinit var insetsController: WindowInsetsControllerCompat
 
+    // Live mirror of the ride screen the bike is showing (map / custom screens). Frames are copied
+    // from the dash Presentation window; touches on the phone go back to it via GpxSession.
+    private lateinit var mirror: ImageView
+    private var mirroring = false
+    private var grabbing = false
+    private var shownBmp: Bitmap? = null
+    private var spareBmp: Bitmap? = null
+    private var resumed = false
+    private var lastMode = ""
+    private val ui = Handler(Looper.getMainLooper())
+    private val mirrorTick = object : Runnable {
+        override fun run() {
+            if (!mirroring) return
+            grabFrame()
+            ui.postDelayed(this, MIRROR_FRAME_MS)
+        }
+    }
+    // Swap views automatically when Android Auto / the ride screen starts or stops.
+    private val modeWatch = object : Runnable {
+        override fun run() {
+            if (!resumed) return
+            if (wantedMode() != lastMode) refreshMode(forceReload = false)
+            ui.postDelayed(this, 1500)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_hud_view)
@@ -58,6 +90,8 @@ class HudViewActivity : AppCompatActivity() {
         gpxHost = findViewById(R.id.hud_gpx_host)
         hint = findViewById(R.id.hud_hint)
         titleView = findViewById(R.id.hud_title)
+        mirror = findViewById(R.id.hud_mirror)
+        mirror.setOnTouchListener { _, e -> onMirrorTouch(e); true }
 
         insetsController = WindowInsetsControllerCompat(window, findViewById(R.id.hud_root)).apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -139,7 +173,9 @@ class HudViewActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         refreshMode(forceReload = false)
+        ui.postDelayed(modeWatch, 1500)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -149,6 +185,9 @@ class HudViewActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        resumed = false
+        ui.removeCallbacks(modeWatch)
+        stopMirror()
         if (isFinishing) stopGpxPreview()
         super.onPause()
     }
@@ -161,10 +200,22 @@ class HudViewActivity : AppCompatActivity() {
     private fun sessionKey(): String =
         "${GpxSession.mode}|${GpxSession.trackName}|${GpxSession.trackFile?.absolutePath}|${GpxSession.destination?.lat}|${GpxSession.destination?.lon}"
 
+    private fun wantedMode(): String = when {
+        AaVideoBridge.pipeline != null -> "aa"
+        VideoPipeline.ownDash?.dashWindow() != null -> "mirror"
+        GpxSession.active -> "gpx"
+        else -> "none"
+    }
+
     private fun refreshMode(forceReload: Boolean) {
-        // Live Android Auto video always wins: the phone Map preview is only a fallback for when
-        // there's no bike pipeline. This keeps a previously-opened preview from sticking over the
-        // real HUD once the bike connects.
+        // Live Android Auto video always wins. Next best is a true mirror of the ride screen the
+        // bike is showing; the phone-only Map preview is just a fallback with no bike at all.
+        lastMode = wantedMode()
+        if (lastMode == "mirror") {
+            startMirror()
+            return
+        }
+        stopMirror()
         val live = AaVideoBridge.pipeline != null
         val wantGpx = !live && GpxSession.active
         if (wantGpx) {
@@ -251,6 +302,82 @@ class HudViewActivity : AppCompatActivity() {
         LogBus.log("[HUD] Map preview bound (${GpxSession.mode} '${GpxSession.trackName}')")
     }
 
+    private fun startMirror() {
+        stopGpxPreview()
+        surface.visibility = View.GONE
+        gpxHost.visibility = View.GONE
+        hint.visibility = View.GONE
+        mirror.visibility = View.VISIBLE
+        findViewById<View>(R.id.hud_topbar).visibility = if (fullscreen) View.GONE else View.VISIBLE
+        findViewById<View>(R.id.hud_map_hub).visibility = View.GONE
+        findViewById<View>(R.id.hud_controls).visibility = if (fullscreen) View.GONE else View.VISIBLE
+        findViewById<View>(R.id.hud_toggle_controls).visibility = View.VISIBLE
+        titleView.text = getString(R.string.hud_mirror_title)
+        if (!mirroring) {
+            mirroring = true
+            LogBus.log("[HUD] mirroring ride screen")
+            ui.post(mirrorTick)
+        }
+    }
+
+    private fun stopMirror() {
+        if (!mirroring) return
+        mirroring = false
+        ui.removeCallbacks(mirrorTick)
+        mirror.visibility = View.GONE
+        mirror.setImageDrawable(null)
+        shownBmp = null
+        spareBmp = null
+    }
+
+    private fun grabFrame() {
+        if (grabbing) return
+        val pipe = VideoPipeline.ownDash
+        val win = pipe?.dashWindow()
+        if (pipe == null || win == null) { refreshMode(forceReload = false); return }
+        val (w, h) = pipe.dashSize()
+        if (w <= 0 || h <= 0) return
+        val bmp = spareBmp?.takeIf { it.width == w && it.height == h }
+            ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        grabbing = true
+        try {
+            PixelCopy.request(win, bmp, { result ->
+                grabbing = false
+                if (result != PixelCopy.SUCCESS && !softwareDraw(win, bmp)) return@request
+                showFrame(bmp)
+            }, ui)
+        } catch (e: Exception) {
+            grabbing = false
+            if (softwareDraw(win, bmp)) showFrame(bmp)
+        }
+    }
+
+    /** Fallback when the window can't be pixel-copied (map tiles may be missing in this path). */
+    private fun softwareDraw(win: android.view.Window, bmp: Bitmap): Boolean = try {
+        win.decorView.draw(Canvas(bmp)); true
+    } catch (_: Exception) { false }
+
+    private fun showFrame(bmp: Bitmap) {
+        if (!mirroring) return
+        spareBmp = shownBmp
+        shownBmp = bmp
+        mirror.setImageBitmap(bmp)
+    }
+
+    private fun onMirrorTouch(e: MotionEvent) {
+        if (!mirroring) return
+        val action = when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> 0
+            MotionEvent.ACTION_MOVE -> 2
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 1
+            else -> return
+        }
+        val (sw, sh) = VideoPipeline.ownDash?.dashSize() ?: return
+        val idx = e.findPointerIndex(0).takeIf { it >= 0 } ?: return
+        val src = mapToRect(e.getX(idx), e.getY(idx), mirror.width, mirror.height, sw, sh, clamp = action != 0) ?: return
+        GpxSession.dispatchTouch(action, src.first, src.second)
+    }
+
     private fun stopGpxPreview() {
         if (!gpxPreview && gpxUi == null) {
             boundSessionKey = null
@@ -327,11 +454,13 @@ class HudViewActivity : AppCompatActivity() {
         sink(action, e.getPointerId(index), src.first, src.second)
     }
 
-    private fun mapToSource(vx: Float, vy: Float): Pair<Int, Int>? {
-        val vw = surface.width
-        val vh = surface.height
-        val sw = BikeProfileHolder.aaUsableWidth
-        val sh = BikeProfileHolder.aaUsableHeight
+    private fun mapToSource(vx: Float, vy: Float): Pair<Int, Int>? = mapToRect(
+        vx, vy, surface.width, surface.height,
+        BikeProfileHolder.aaUsableWidth, BikeProfileHolder.aaUsableHeight, clamp = false,
+    )
+
+    /** Phone view point → source canvas point, for a source letterboxed (fit-center) in the view. */
+    private fun mapToRect(vx: Float, vy: Float, vw: Int, vh: Int, sw: Int, sh: Int, clamp: Boolean): Pair<Int, Int>? {
         if (vw == 0 || vh == 0 || sw == 0 || sh == 0) return null
 
         val srcAspect = sw.toFloat() / sh
@@ -348,7 +477,7 @@ class HudViewActivity : AppCompatActivity() {
 
         val rx = vx - rectX
         val ry = vy - rectY
-        if (rx < 0 || ry < 0 || rx >= rectW || ry >= rectH) return null
+        if (!clamp && (rx < 0 || ry < 0 || rx >= rectW || ry >= rectH)) return null
         val sx = (rx * sw / rectW).toInt().coerceIn(0, sw - 1)
         val sy = (ry * sh / rectH).toInt().coerceIn(0, sh - 1)
         return sx to sy
@@ -359,7 +488,7 @@ class HudViewActivity : AppCompatActivity() {
             Toast.makeText(this, "AA controls need a bike connection", Toast.LENGTH_SHORT).show()
             return
         }
-        val sink = AaVideoBridge.keySink
+        val sink = (if (mirroring) MapInputBridge.keySink else null) ?: AaVideoBridge.keySink
         if (sink == null) {
             Toast.makeText(this, "Connect to the bike first", Toast.LENGTH_SHORT).show()
         } else {
@@ -372,7 +501,7 @@ class HudViewActivity : AppCompatActivity() {
             Toast.makeText(this, "AA controls need a bike connection", Toast.LENGTH_SHORT).show()
             return
         }
-        val sink = AaVideoBridge.scrollSink
+        val sink = (if (mirroring) MapInputBridge.scrollSink else null) ?: AaVideoBridge.scrollSink
         if (sink == null) {
             Toast.makeText(this, "Connect to the bike first", Toast.LENGTH_SHORT).show()
         } else {
@@ -390,6 +519,7 @@ class HudViewActivity : AppCompatActivity() {
 
     companion object {
         private const val REQ_MIC = 72
+        private const val MIRROR_FRAME_MS = 70L
         const val EXTRA_GPX_PREVIEW = "gpx_preview"
         const val EXTRA_FORCE_RELOAD = "gpx_force_reload"
 

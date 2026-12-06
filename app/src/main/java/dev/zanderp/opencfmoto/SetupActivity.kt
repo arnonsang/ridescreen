@@ -67,6 +67,8 @@ class SetupActivity : AppCompatActivity() {
             v.setPadding(v.paddingLeft, b.top, v.paddingRight, b.bottom)
             insets
         }
+        // Section chips + Advanced fold (re-arranges the cards below; keep after the inset listener).
+        SetupNav.install(this)
 
         step1Title = findViewById(R.id.step1_title)
         step1Btn = findViewById(R.id.step1_btn)

@@ -36,6 +36,7 @@ object GpxSession {
         private set
 
     @Volatile private var touchTarget: View? = null
+    private var touchDownAt = 0L
 
     /** Hub asked the map to build a there-and-back circuit once a destination is set. */
     @Volatile var pendingCircuit: Boolean = false
@@ -123,7 +124,9 @@ object GpxSession {
         val y = canvasY.toFloat()
         target.post {
             val t = SystemClock.uptimeMillis()
-            val ev = MotionEvent.obtain(t, t, motion, x, y, 0)
+            // One downTime per gesture so long-press / fling / scroll work on the dash.
+            if (motion == MotionEvent.ACTION_DOWN) touchDownAt = t
+            val ev = MotionEvent.obtain(touchDownAt.takeIf { it > 0 } ?: t, t, motion, x, y, 0)
             try {
                 target.dispatchTouchEvent(ev)
             } finally {

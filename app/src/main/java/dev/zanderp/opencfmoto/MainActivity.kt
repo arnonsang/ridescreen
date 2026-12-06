@@ -1958,7 +1958,16 @@ class MainActivity : AppCompatActivity() {
                 setCompoundDrawables(null, bubble, null, null)
                 compoundDrawablePadding = (4 * dp).toInt()
                 text = getString(label)
-                setOnClickListener { PkeUnlockUi.quick(this@MainActivity, action) { pkeRefresh() } }
+                if (action == PkeUnlock.Action.UNLOCK) {
+                    // Unlock needs a hold, so a brush of the screen in a pocket never opens the bike.
+                    setOnClickListener { Toast.makeText(this@MainActivity, R.string.pke_hold_to_unlock, Toast.LENGTH_SHORT).show() }
+                    setOnLongClickListener {
+                        performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                        PkeUnlockUi.held(this@MainActivity, action) { pkeRefresh() }; true
+                    }
+                } else {
+                    setOnClickListener { PkeUnlockUi.quick(this@MainActivity, action) { pkeRefresh() } }
+                }
             }
         }
         bind(R.id.pke_act_unlock, R.drawable.ic_line_unlock, 0xFF5FD07A.toInt(), R.string.pke_short_unlock, PkeUnlock.Action.UNLOCK)

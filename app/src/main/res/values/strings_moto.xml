@@ -67,4 +67,5 @@
     <string name="aa_clear_snack">Android Auto still \"Connecting…\"? Force stop clears it, no restart needed.</string>
     <string name="aa_clear_snack_action">Clear it</string>
     <string name="aa_clear_toast">Tap \"Force stop\", then OK</string>
+    <string name="pke_hold_to_unlock">Hold Unlock to open the bike</string>
 </resources>

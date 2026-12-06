@@ -122,7 +122,16 @@ object PkeUnlockUi {
     }
 
     /** Lock and unlock go out on one tap; the seat and fuel-cap releases ask first. */
-    internal fun needsConfirm(a: PkeUnlock.Action) = a == PkeUnlock.Action.OILBOX || a == PkeUnlock.Action.CUSHION
+    // ZTDash: Unlock is never a single accidental tap (home strip: hold; widget / elsewhere: confirm).
+    internal fun needsConfirm(a: PkeUnlock.Action) =
+        a == PkeUnlock.Action.UNLOCK || a == PkeUnlock.Action.OILBOX || a == PkeUnlock.Action.CUSHION
+
+    /** The rider held the button down: that is the confirmation, send straight away. */
+    fun held(activity: Activity, action: PkeUnlock.Action, then: () -> Unit = {}) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        if (PkeBattery.code(activity).length < 8 || !PkeUnlock.isValidMcuId(PkeUnlock.mcuId(activity))) { show(activity); return }
+        runQuick(activity, action, then)
+    }
 
     internal fun actionLabel(ctx: Context, a: PkeUnlock.Action): String = ctx.getString(
         when (a) {

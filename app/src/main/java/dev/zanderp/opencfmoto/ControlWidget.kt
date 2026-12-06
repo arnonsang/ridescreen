@@ -36,7 +36,7 @@ import java.util.Locale
  * reading (lock state, voltage, time), and a band with five buttons — Connect, Unlock, Lock, Seat and
  * Fuel cap. Same look as the home screen: the app's greens, gold Archivo Black title, line icons in a
  * tinted circle per function. Connect behaves like [ConnectWidget] and shows its status; Unlock and Lock
- * go out on one tap through [PkeActionService]; Seat and Fuel cap first ask in [PkeConfirmActivity].
+ * go out on one tap through [PkeActionService]; Unlock, Seat and Fuel cap first ask in [PkeConfirmActivity].
  * RemoteViews can't draw text in a custom font or use fractions, so the header and each button are
  * drawn as bitmaps at the widget's real size.
  */
@@ -122,7 +122,7 @@ class ControlWidget : AppWidgetProvider() {
                 )
                 val pis = mapOf(
                     R.id.wk_connect to connectPi,
-                    R.id.wk_unlock to servicePi(ctx, 4322, PkeUnlock.Action.UNLOCK),
+                    R.id.wk_unlock to confirmPi(ctx, 4322, PkeUnlock.Action.UNLOCK),
                     R.id.wk_lock to servicePi(ctx, 4323, PkeUnlock.Action.LOCK),
                     R.id.wk_seat to confirmPi(ctx, 4324, PkeUnlock.Action.CUSHION),
                     R.id.wk_fuel to confirmPi(ctx, 4325, PkeUnlock.Action.OILBOX),

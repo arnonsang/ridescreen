@@ -746,8 +746,18 @@ class AndroidAutoService : Service() {
      * video pipeline running so the bike HUD map keeps streaming until the rider taps Stop.
      */
     override fun onTaskRemoved(rootIntent: Intent?) {
-        LogBus.log("[AA] app task removed — keeping projection / FGS alive for bike HUD")
-        reacquireLocks()
+        // Swiping the app away mid-ride keeps the dash streaming. Any other time (still linking,
+        // parked, failed) it means "I'm done": stop properly so Android Auto gets a ByeBye and is not
+        // left on "Connecting to Android Auto…" with nothing behind it.
+        val p = ConnectionState.phase
+        if (p == Phase.STREAMING || p == Phase.MIRRORING || p == Phase.RECONNECTING) {
+            LogBus.log("[AA] app task removed while riding (${p.logLabel}) — keeping projection alive")
+            reacquireLocks()
+        } else {
+            LogBus.log("[AA] app task removed while ${p.logLabel} — stopping Android Auto link")
+            dev.zanderp.opencfmoto.aa.AaSelfMode.cancel()
+            watchdogHandler.post { fullTeardown() }
+        }
         super.onTaskRemoved(rootIntent)
     }
 

@@ -12,9 +12,13 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.Point
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.widget.TextView
 import android.widget.Toast
+import android.widget.SeekBar
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -30,6 +34,7 @@ import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Overlay
 import org.osmdroid.views.overlay.Polyline
 import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlin.math.abs
@@ -51,6 +56,37 @@ class TripMapActivity : AppCompatActivity() {
     private var framed = false
     private var renderGen = 0
     private var shownTrip: Trip? = null
+    private var routeTrips: List<Trip> = emptyList()
+    private var routeLines: List<List<GeoPoint>> = emptyList()
+    private var selectedRoute = -1
+    private var routeCard: View? = null
+    private val idRouteText = View.generateViewId()
+    private val idRouteOpen = View.generateViewId()
+    private var playbackMarker: Marker? = null
+    private var playbackPlaying = false
+    private var playbackStartTripMs = 0L
+    private var playbackStartedElapsedMs = 0L
+    private var playbackTimeMs = 0L
+    private lateinit var playbackButton: MaterialButton
+    private lateinit var playbackSeek: SeekBar
+    private lateinit var playbackStatus: TextView
+    private val playbackHandler = Handler(Looper.getMainLooper())
+    private val playbackTick = object : Runnable {
+        override fun run() {
+            val trip = shownTrip ?: return
+            if (!playbackPlaying) return
+            val elapsed = SystemClock.elapsedRealtime() - playbackStartedElapsedMs
+            val t = playbackStartTripMs + elapsed * PLAYBACK_RATE
+            if (t >= trip.end) {
+                updatePlayback(trip, trip.end)
+                playbackPlaying = false
+                playbackButton.setText(R.string.trip_replay_play)
+            } else {
+                updatePlayback(trip, t)
+                playbackHandler.postDelayed(this, 100L)
+            }
+        }
+    }
 
     enum class Period { MONTH, YEAR, ALL }
 
@@ -79,24 +115,114 @@ class TripMapActivity : AppCompatActivity() {
         val id = intent.getStringExtra(EXTRA_ID)
         val trip = id?.let { TripStore.get(this, it) }
         if (trip == null) {
-            Toast.makeText(this, "Trip not found", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.fmt_trip_not_found, Toast.LENGTH_SHORT).show()
             finish()
             return
         }
         shownTrip = trip
+        playbackButton = findViewById(R.id.map_playback_button)
+        playbackSeek = findViewById(R.id.map_playback_seek)
+        playbackStatus = findViewById(R.id.map_playback_status)
 
         findViewById<TextView>(R.id.map_title).text = TripNames.title(this, trip)
-        findViewById<TextView>(R.id.map_stats).text =
-            "${trip.distanceText()} · ${trip.durationText()} · avg ${trip.avgKmh} · max ${trip.maxKmh} km/h\n" +
-            getString(R.string.map_speed_legend)
+        findViewById<TextView>(R.id.map_stats).text = buildString {
+            append("${trip.distanceText(Fmt.imperial(this@TripMapActivity))} · ${trip.durationText()} · ${getString(R.string.fmt_avg_max, Fmt.speed(this@TripMapActivity, trip.avgKmh), Fmt.speed(this@TripMapActivity, trip.maxKmh))}\n")
+            append(getString(R.string.map_speed_legend))
+            trip.obdSummary()?.let { s ->
+                append('\n')
+                append(getString(
+                    R.string.trip_obd_summary,
+                    s.sampleCount,
+                    s.maxRpm?.roundToInt()?.toString() ?: "—",
+                    s.maxCoolantC?.roundToInt()?.toString() ?: "—",
+                    s.avgThrottlePct?.let { String.format(Locale.getDefault(), "%.1f", it) } ?: "—",
+                    s.avgVoltage?.let { String.format(Locale.getDefault(), "%.1f", it) } ?: "—",
+                ))
+            }
+        }
 
         renderRoute(trip)
+        setupPlayback(trip)
         compareWithUsual(trip)
         findViewById<View>(R.id.map_share).setOnClickListener { RideShare.shareTrip(this, trip) }
         findViewById<View>(R.id.map_video).apply {
             visibility = View.VISIBLE
             setOnClickListener { TripVideoActivity.start(this@TripMapActivity, trip.id) }
         }
+    }
+
+    private fun setupPlayback(trip: Trip) {
+        if (trip.points.size < 2 || trip.end <= trip.start) return
+        findViewById<View>(R.id.map_playback).visibility = View.VISIBLE
+        playbackButton.setOnClickListener { togglePlayback(trip) }
+        playbackSeek.max = 1000
+        playbackSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
+                if (fromUser) {
+                    playbackPlaying = false
+                    playbackHandler.removeCallbacks(playbackTick)
+                    playbackButton.setText(R.string.trip_replay_play)
+                    val t = trip.start + (trip.end - trip.start) * progress / 1000L
+                    updatePlayback(trip, t)
+                }
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar) { pausePlayback() }
+            override fun onStopTrackingTouch(seekBar: SeekBar) {}
+        })
+        updatePlayback(trip, trip.start)
+    }
+
+    private fun togglePlayback(trip: Trip) {
+        if (playbackPlaying) {
+            pausePlayback()
+            return
+        }
+        if (playbackTimeMs >= trip.end) updatePlayback(trip, trip.start)
+        playbackPlaying = true
+        playbackStartTripMs = playbackTimeMs
+        playbackStartedElapsedMs = SystemClock.elapsedRealtime()
+        playbackButton.setText(R.string.trip_replay_pause)
+        playbackHandler.post(playbackTick)
+    }
+
+    private fun pausePlayback() {
+        playbackPlaying = false
+        playbackHandler.removeCallbacks(playbackTick)
+        if (this::playbackButton.isInitialized) playbackButton.setText(R.string.trip_replay_play)
+    }
+
+    private fun updatePlayback(trip: Trip, timeMs: Long) {
+        playbackTimeMs = timeMs.coerceIn(trip.start, trip.end)
+        val points = trip.points
+        var i = points.binarySearchBy(playbackTimeMs) { it.time }
+        if (i < 0) i = (-i - 1).coerceIn(1, points.lastIndex)
+        val a = points[(i - 1).coerceAtLeast(0)]
+        val b = points[i]
+        val span = (b.time - a.time).coerceAtLeast(1L)
+        val f = ((playbackTimeMs - a.time).toDouble() / span).coerceIn(0.0, 1.0)
+        val here = GeoPoint(a.lat + (b.lat - a.lat) * f, a.lon + (b.lon - a.lon) * f)
+        val marker = playbackMarker ?: Marker(map).also {
+            it.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+            it.title = getString(R.string.trip_replay_marker)
+            it.icon?.setTint(ContextCompat.getColor(this, R.color.brand_gold))
+            playbackMarker = it
+            map.overlays.add(it)
+        }
+        marker.position = here
+        marker.title = getString(R.string.trip_replay_marker)
+        val speed = (a.speedMs + (b.speedMs - a.speedMs) * f.toFloat()) * 3.6f
+        val obd = trip.obdAt(playbackTimeMs)
+        playbackStatus.text = getString(
+            R.string.trip_replay_status,
+            java.text.SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(playbackTimeMs)),
+            speed.roundToInt(),
+            obd?.rpm?.roundToInt()?.toString() ?: "—",
+            obd?.coolantC?.roundToInt()?.toString() ?: "—",
+            obd?.relativeThrottlePct?.roundToInt()?.toString() ?: "—",
+        )
+        playbackSeek.progress = (((playbackTimeMs - trip.start).toDouble() / (trip.end - trip.start)) * playbackSeek.max)
+            .roundToInt().coerceIn(0, playbackSeek.max)
+        map.invalidate()
     }
 
     /** "🎬 Vídeo · 2 creado(s)" once this trip has videos made (refreshed when coming back). */
@@ -158,7 +284,7 @@ class TripMapActivity : AppCompatActivity() {
         sb.append("\n\n").append(getString(R.string.cmp_detail_still, mins(t.stillS), t.stops, mins(u.stillS), u.stops))
         sb.append("\n").append(getString(R.string.cmp_detail_pace, t.movingKmh.roundToInt(), u.movingKmh.roundToInt()))
         sb.append("\n").append(getString(R.string.cmp_detail_km,
-            String.format(Locale.getDefault(), "%.1f", t.km), String.format(Locale.getDefault(), "%.1f", u.km)))
+            Fmt.distance(this, t.km * 1000.0, 1), Fmt.decimal(Fmt.distanceValue(this, u.km * 1000.0), 1)))
         if (TripCompare.significant(r.diffS)) {
             val slower = r.diffS > 0
             sb.append("\n\n").append(r.main?.let { getString(R.string.cmp_detail_main, factorText(it, slower)) }
@@ -198,8 +324,8 @@ class TripMapActivity : AppCompatActivity() {
         }
         flush()
 
-        addMarker(geo.first(), "Start", Color.GREEN)
-        if (geo.size > 1) addMarker(geo.last(), "End", Color.RED)
+        addMarker(geo.first(), getString(R.string.trip_start), Color.GREEN)
+        if (geo.size > 1) addMarker(geo.last(), getString(R.string.dash_end), Color.RED)
         frame(geo, 1.4f)
     }
 
@@ -257,7 +383,7 @@ class TripMapActivity : AppCompatActivity() {
         val trips = filtered()
         val km = trips.sumOf { it.distanceKm }
         findViewById<TextView>(R.id.map_stats).text =
-            getString(R.string.all_rides_stats, trips.size, String.format(Locale.getDefault(), "%.0f", km))
+            getString(R.string.all_rides_stats, trips.size, Fmt.distance(this, km * 1000.0, 0))
 
         map.overlays.clear()
         val all = ArrayList<GeoPoint>()
@@ -278,15 +404,17 @@ class TripMapActivity : AppCompatActivity() {
             return
         } else {
             renderGen++
-            val gold = ContextCompat.getColor(this, R.color.brand_orange)
             val lines = trips.map { t ->
                 val step = maxOf(1, t.points.size / 500)
                 t.points.filterIndexed { i, _ -> i % step == 0 || i == t.points.lastIndex }
                     .map { GeoPoint(it.lat, it.lon) }
             }
             lines.forEach { all.addAll(it) }
-            lines.forEach { map.overlays.add(casing(it)) } // all casings first so lines sit on top
-            lines.forEach { map.overlays.add(line(it, gold, LINE_DP)) }
+            routeTrips = trips
+            routeLines = lines
+            selectedRoute = -1
+            hideRouteCard()
+            drawRoutes()
         }
         map.invalidate()
         if (all.isEmpty()) {
@@ -295,6 +423,105 @@ class TripMapActivity : AppCompatActivity() {
             framed = true
             frame(all, 1.2f)
         }
+    }
+
+    /** Routes of the "all rides" map. With no selection this draws exactly as before. */
+    private fun drawRoutes() {
+        map.overlays.clear()
+        val gold = ContextCompat.getColor(this, R.color.brand_orange)
+        val sel = selectedRoute
+        if (sel < 0) {
+            routeLines.forEach { map.overlays.add(casing(it)) } // all casings first so lines sit on top
+            routeLines.forEach { map.overlays.add(line(it, gold, LINE_DP)) }
+        } else {
+            val dim = Color.argb(70, Color.red(gold), Color.green(gold), Color.blue(gold))
+            routeLines.forEachIndexed { i, l -> if (i != sel) map.overlays.add(line(l, dim, LINE_DP * 0.75f)) }
+            routeLines.getOrNull(sel)?.let {
+                map.overlays.add(line(it, Color.WHITE, LINE_DP + 6f))   // halo
+                map.overlays.add(line(it, gold, LINE_DP + 2f))
+            }
+        }
+        map.overlays.add(RouteTapOverlay())
+        map.invalidate()
+    }
+
+    /** Taps on a route select it; taps on a gap clear the selection. */
+    private inner class RouteTapOverlay : Overlay() {
+        override fun draw(c: Canvas, mapView: MapView, shadow: Boolean) {}
+
+        override fun onSingleTapConfirmed(e: android.view.MotionEvent, mapView: MapView): Boolean {
+            if (routeLines.isEmpty()) return false
+            val proj = mapView.projection
+            val pt = Point()
+            val px = routeLines.map { l ->
+                val arr = FloatArray(l.size * 2)
+                l.forEachIndexed { i, g ->
+                    proj.toPixels(g, pt)
+                    arr[2 * i] = pt.x.toFloat(); arr[2 * i + 1] = pt.y.toFloat()
+                }
+                arr
+            }
+            val hit = RouteHit.nearest(px, e.x, e.y, 24f * density)
+            if (hit == selectedRoute) return hit >= 0
+            selectedRoute = hit
+            if (hit >= 0) showRouteCard(routeTrips[hit]) else hideRouteCard()
+            drawRoutes()
+            return hit >= 0
+        }
+    }
+
+    private fun hideRouteCard() {
+        routeCard?.visibility = View.GONE
+    }
+
+    private fun showRouteCard(trip: Trip) {
+        val card = routeCard ?: buildRouteCard().also { routeCard = it }
+        val name = TripNames.cached(this, trip)
+        val head = if (name.isNullOrBlank()) trip.dateText() else "$name · ${trip.dateText()}"
+        card.findViewById<TextView>(idRouteText).text =
+            head + "\n" + Fmt.distance(this, trip.distanceKm * 1000.0)
+        card.findViewById<View>(idRouteOpen).setOnClickListener { start(this, trip.id) }
+        card.visibility = View.VISIBLE
+    }
+
+    /** Pill over the bottom of the map: trip name/date, distance and an Open button. */
+    private fun buildRouteCard(): View {
+        val d = density
+        val frame = map.parent as? android.widget.FrameLayout ?: run {
+            val parent = map.parent as android.view.ViewGroup
+            val idx = parent.indexOfChild(map)
+            val lp = map.layoutParams
+            parent.removeView(map)
+            val f = android.widget.FrameLayout(this)
+            f.addView(map, android.widget.FrameLayout.LayoutParams(-1, -1))
+            parent.addView(f, idx, lp)
+            f
+        }
+        val row = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding((16 * d).toInt(), (10 * d).toInt(), (10 * d).toInt(), (10 * d).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 24 * d
+                setColor(ContextCompat.getColor(this@TripMapActivity, R.color.surface))
+            }
+            elevation = 6 * d
+            visibility = View.GONE
+        }
+        row.addView(TextView(this).apply {
+            id = idRouteText
+            setTextColor(ContextCompat.getColor(this@TripMapActivity, R.color.text_primary))
+            textSize = 14f
+        }, android.widget.LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(MaterialButton(this).apply {
+            id = idRouteOpen
+            setText(R.string.tr_open)
+        })
+        frame.addView(row, android.widget.FrameLayout.LayoutParams(-1, -2).apply {
+            gravity = android.view.Gravity.BOTTOM
+            setMargins((12 * d).toInt(), 0, (12 * d).toInt(), (16 * d).toInt())
+        })
+        return row
     }
 
     private fun highlight(id: Int, on: Boolean) {
@@ -388,6 +615,7 @@ class TripMapActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        pausePlayback()
         if (this::map.isInitialized) map.onPause()
     }
 
@@ -395,6 +623,7 @@ class TripMapActivity : AppCompatActivity() {
         private const val EXTRA_ID = "trip_id"
         private const val EXTRA_ALL = "all_trips"
         private const val LINE_DP = 4f
+        private const val PLAYBACK_RATE = 20L
 
         fun start(ctx: Context, id: String) {
             ctx.startActivity(Intent(ctx, TripMapActivity::class.java).putExtra(EXTRA_ID, id))

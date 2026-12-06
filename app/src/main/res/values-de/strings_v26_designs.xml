@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dash_design_clean">Clean</string>
+    <string name="dash_design_pit">Pit</string>
+    <string name="dash_design_classic">Classic</string>
+    <string name="dash_design_focus">Focus</string>
+    <string name="dash_design_window">Android Auto + Daten</string>
+    <string name="dash_design_led">LED</string>
+    <string name="dash_design_analog">Analog</string>
+    <string name="dash_design_vfd">VFD</string>
+    <string name="dash_design_minimal">Minimal</string>
+    <string name="dash_design_cockpit">Cockpit</string>
+    <string name="dash_window_crop_title">Android-Auto-Fenster: untere Leiste ausblenden</string>
+    <string name="dash_window_crop_off">Aus</string>
+    <string name="dash_window_crop_small">Klein</string>
+    <string name="dash_window_crop_medium">Mittel (Standard)</string>
+    <string name="dash_window_crop_large">Groß</string>
+    <string name="dash_window_crop_row">%1$s (%2$d %%)</string>
+    <string name="dash_window_crop_value">%1$d %% am unteren Rand ausblenden</string>
+    <string name="dash_window_crop_done">Fertig</string>
+    <string name="dash_window_crop_default">Standard (%1$d %%)</string>
+</resources>

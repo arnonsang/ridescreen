@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dash_design_clean">Čistý</string>
+    <string name="dash_design_pit">Pit</string>
+    <string name="dash_design_classic">Klasický</string>
+    <string name="dash_design_focus">Fokus</string>
+    <string name="dash_design_window">Android Auto + data</string>
+    <string name="dash_design_led">LED</string>
+    <string name="dash_design_analog">Analogový</string>
+    <string name="dash_design_vfd">VFD</string>
+    <string name="dash_design_minimal">Minimální</string>
+    <string name="dash_design_cockpit">Kokpit</string>
+    <string name="dash_window_crop_title">Okno Android Auto: skrýt spodní lištu</string>
+    <string name="dash_window_crop_off">Vypnuto</string>
+    <string name="dash_window_crop_small">Malá</string>
+    <string name="dash_window_crop_medium">Střední (výchozí)</string>
+    <string name="dash_window_crop_large">Velká</string>
+    <string name="dash_window_crop_row">%1$s (%2$d %%)</string>
+    <string name="dash_window_crop_value">Skrýt %1$d %% spodní části</string>
+    <string name="dash_window_crop_done">Hotovo</string>
+    <string name="dash_window_crop_default">Výchozí (%1$d %%)</string>
+</resources>

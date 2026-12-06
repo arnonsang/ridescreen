@@ -54,9 +54,10 @@ object AnonymousTelemetry {
     }
 
     /** Queue a non-fatal connection/UI error (rate-limited). No-op when telemetry is off. */
-    fun reportError(ctx: Context, detail: String) {
+    fun reportError(ctx: Context, detail: String, oncePerDay: Boolean = false) {
         if (!AppSettings.anonymousTelemetry(ctx)) return
         val now = System.currentTimeMillis()
+        if (oncePerDay && !firstToday(ctx, detail, now)) return
         if (now - lastErrorEnqueueMs < ERROR_COOLDOWN_MS) return
         lastErrorEnqueueMs = now
         io.execute {
@@ -66,6 +67,22 @@ object AnonymousTelemetry {
             } catch (_: Exception) {
             }
         }
+    }
+
+    /**
+     * v2.4 · Status hints shown to the rider ("phone Wi‑Fi is off", "allow Nearby devices") were ~half
+     * of all error reports (Cloudflare, 31 Oct 2026). They are guidance, not bugs: one per message per
+     * install per day is enough to see how often riders hit them.
+     */
+    private fun firstToday(ctx: Context, detail: String, now: Long): Boolean {
+        val p = ctx.getSharedPreferences("telemetry_hints", Context.MODE_PRIVATE)
+        val day = now / 86_400_000L
+        val key = "h" + detail.take(120).hashCode()
+        if (p.getLong(key, -1L) == day) return false
+        val e = p.edit()
+        if (p.all.size > 200) e.clear()
+        e.putLong(key, day).apply()
+        return true
     }
 
     fun flushSoon(ctx: Context) {
@@ -116,7 +133,7 @@ object AnonymousTelemetry {
 
     private fun maybeEnqueuePing(ctx: Context) {
         val p = prefs(ctx)
-        // A new receiver (e.g. v1 → v1.1 moved from the upstream Worker to RideScreen AA's own)
+        // A new receiver (e.g. v1 → v1.1 moved from the upstream Worker to ZTDash's own)
         // hasn't seen this install yet: ping now instead of waiting out the 20 h interval.
         val sameEndpoint = p.getString(KEY_PING_ENDPOINT, null) == endpoint()
         val last = if (sameEndpoint) p.getLong(KEY_LAST_PING_MS, 0L) else 0L
@@ -214,6 +231,13 @@ object AnonymousTelemetry {
             body.put("store", BuildConfig.STORE)
             body.put("androidSdk", Build.VERSION.SDK_INT)
             body.put("locale", Locale.getDefault().toLanguageTag())
+            // Phone model and RAM (public build info), to see which phones the low-memory kills concentrate on.
+            TelemetryDevice.label(Build.MANUFACTURER, Build.MODEL).takeIf { it.isNotEmpty() }?.let { body.put("device", it) }
+            try {
+                val mi = android.app.ActivityManager.MemoryInfo()
+                (ctx.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager)?.getMemoryInfo(mi)
+                TelemetryDevice.ramMb(mi.totalMem).takeIf { it > 0 }?.let { body.put("ramMb", it) }
+            } catch (_: Exception) {}
             val payload = item.optString("payload", "")
             if (payload.isNotBlank()) body.put("payload", payload)
             val bytes = body.toString().toByteArray(Charsets.UTF_8)

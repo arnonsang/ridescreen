@@ -1,6 +1,8 @@
 package dev.zanderp.opencfmoto
 
+import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
+import android.opengl.GLUtils
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
@@ -96,6 +98,161 @@ class AaCompositor(private val log: (String) -> Unit) {
 
     private val texMatrix = FloatArray(16)
 
+    // v2.4 · welcome / goodbye card: a bitmap shown on the dash INSTEAD of the AA frame for a few seconds
+    // (it covers the usable area; the rest stays black). Built on the GL thread once the area is known.
+    @Volatile private var cardUntil = 0L
+    private var cardPending: Bitmap? = null
+    private var cardTex = 0
+    private var cardProg = 0
+    private var cardPos = 0
+    private var cardTc = 0
+    private var cardSampler = 0
+    private val cardQuad: FloatBuffer = ByteBuffer
+        .allocateDirect(4 * 4 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+            // Same positions as [quad]; v flipped because a Bitmap's first row is the TOP.
+            put(floatArrayOf(
+                -1f, -1f, 0f, 1f,
+                 1f, -1f, 1f, 1f,
+                -1f,  1f, 0f, 0f,
+                 1f,  1f, 1f, 0f,
+            ))
+            position(0)
+        }
+
+    // v2.4 · live layer (custom dashboard): like a card that never ends and is rebuilt every
+    // [LIVE_TICK_MS]. While it is set the Android Auto frames are still decoded (so audio / guidance keep
+    // flowing and going back is instant) but they are not drawn: the encoder only sees the dashboard.
+    @Volatile private var liveBuild: ((Int, Int) -> Bitmap?)? = null
+    private var cardKeep = false
+    /** The pending/shown bitmap covers the whole canvas (live dashboard), not the margin area (cards). */
+    private var cardFullCanvas = false          // true: [cardPending] belongs to the caller (reused), don't recycle it
+    private val LIVE_TICK_MS = 125L       // 8 fps: gauges don't need more, and a static scene is cheap to encode
+
+    // A4 · [liveSig] returns what the dashboard would paint (already rounded). Same as last tick → no
+    // redraw, no upload, no encode; still redrawn at least every [LIVE_FORCE_MS].
+    @Volatile private var liveSig: (() -> Any?)? = null
+    private var lastLiveSig: Any? = null
+    private var lastLiveDrawMs = 0L
+    private var liveForce = true
+    private val LIVE_FORCE_MS = 2_000L
+
+    // 2.5 · Android Auto window inside the custom dashboard: the live layer is drawn first, then the
+    // latest Android Auto frame, aspect-fit (nothing cropped) into [AaWindowLayout.window]. Asked each
+    // frame, so switching the dashboard design takes effect at once.
+    @Volatile private var aaWindow: () -> Boolean = { false }
+    /** [aaWindow] as of the last live tick (8 Hz): read every frame without touching the prefs. */
+    @Volatile private var windowCached = false
+
+    /** Turn the live layer on ([build] runs on the GL thread each tick) or off (null: back to Android Auto). */
+    fun setLiveLayer(build: ((Int, Int) -> Bitmap?)?, sig: (() -> Any?)? = null, window: (() -> Boolean)? = null) {
+        handler.post {
+            aaWindow = window ?: { false }
+            windowCached = try { window?.invoke() ?: false } catch (_: Exception) { false }
+            handler.removeCallbacks(liveTick)
+            liveSig = sig
+            liveForce = true
+            liveBuild = build
+            if (build != null) {
+                log("[DASHBOARD] live layer on (${1000 / LIVE_TICK_MS} fps)")
+                liveTick.run()
+            } else {
+                log("[DASHBOARD] live layer off — back to Android Auto")
+                cardKeep = false
+                if (windowSurface != EGL14.EGL_NO_SURFACE) drawFrame()
+            }
+        }
+    }
+
+    private val liveTick = object : Runnable {
+        override fun run() {
+            val build = liveBuild ?: return
+            windowCached = try { aaWindow() } catch (_: Exception) { false }
+            if (!linkIdle && canvasW > 0 && canvasH > 0 && windowSurface != EGL14.EGL_NO_SURFACE &&
+                cardUntil <= android.os.SystemClock.uptimeMillis()) {
+                // The dashboard fills the whole bike canvas: rider margins are for Android Auto, and
+                // the area outside them would otherwise stay black (a bar on top on the 125X).
+                val now = android.os.SystemClock.uptimeMillis()
+                val sig = try { liveSig?.invoke()?.let { listOf(it, canvasW, canvasH) } } catch (_: Exception) { null }
+                if (LiveRedraw.shouldDraw(sig, lastLiveSig, now - lastLiveDrawMs, liveForce, LIVE_FORCE_MS)) {
+                    val bmp = try { build(canvasW, canvasH) } catch (e: Exception) { log("[DASHBOARD] draw failed: $e"); null }
+                    if (bmp != null) {
+                        cardPending = bmp; cardKeep = true; cardFullCanvas = true; drawFrame()
+                        lastLiveSig = sig; lastLiveDrawMs = now; liveForce = false
+                    }
+                }
+            }
+            handler.postDelayed(this, LIVE_TICK_MS)
+        }
+    }
+
+    /** Show a card on the dash for [ms]. [build] gets the usable area size and runs on the GL thread. */
+    fun showCard(ms: Long, build: (Int, Int) -> Bitmap?) {
+        handler.post {
+            if (canvasW == 0 || canvasH == 0 || windowSurface == EGL14.EGL_NO_SURFACE) {
+                log("[CARD] dash output not ready — card skipped"); return@post
+            }
+            val w = if (areaWpx > 0) areaWpx else canvasW
+            val h = if (areaHpx > 0) areaHpx else canvasH
+            val bmp = try { build(w, h) } catch (e: Exception) { log("[CARD] build failed: $e"); null } ?: return@post
+            cardPending = bmp
+            cardKeep = false
+            cardFullCanvas = false
+            val until = android.os.SystemClock.uptimeMillis() + ms
+            cardUntil = until
+            log("[CARD] showing ${w}x$h card for ${ms} ms")
+            drawFrame()
+            handler.postDelayed({
+                if (cardUntil == until) { cardUntil = 0L; liveForce = true; log("[CARD] done — back to Android Auto"); drawFrame() }
+            }, ms + 30)
+        }
+    }
+
+    /** Draws the card / live dashboard bitmap into the rect ([rx],[ry],[rw],[rh]) of the current target
+     *  (GL pixels, bottom-left origin). The bike canvas is (0,0,canvasW,canvasH); the phone preview
+     *  mirrors the same picture scaled into its own rect. */
+    private fun drawCard(rx: Int, ry: Int, rw: Int, rh: Int) {
+        if (cardProg == 0) {
+            cardProg = linkProgram(
+                "attribute vec4 aPos; attribute vec2 aTc; varying vec2 vTc; void main(){ gl_Position=aPos; vTc=aTc; }",
+                "precision mediump float; varying vec2 vTc; uniform sampler2D sTex; void main(){ gl_FragColor=texture2D(sTex,vTc); }",
+            )
+            cardPos = GLES20.glGetAttribLocation(cardProg, "aPos")
+            cardTc = GLES20.glGetAttribLocation(cardProg, "aTc")
+            cardSampler = GLES20.glGetUniformLocation(cardProg, "sTex")
+            val ids = IntArray(1); GLES20.glGenTextures(1, ids, 0); cardTex = ids[0]
+        }
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, cardTex)
+        cardPending?.let { b ->
+            cardPending = null
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, b, 0)
+            if (!cardKeep) b.recycle()
+        }
+        val inArea = areaWpx > 0 && !cardFullCanvas
+        val w = if (inArea) areaWpx else canvasW
+        val h = if (inArea) areaHpx else canvasH
+        val x = if (inArea) areaX else 0
+        val y = if (inArea) canvasH - areaY - areaHpx else 0
+        val sx = rw.toFloat() / canvasW
+        val sy = rh.toFloat() / canvasH
+        GLES20.glViewport(rx + (x * sx).toInt(), ry + (y * sy).toInt(), maxOf(1, (w * sx).toInt()), maxOf(1, (h * sy).toInt()))
+        GLES20.glUseProgram(cardProg)
+        cardQuad.position(0)
+        GLES20.glVertexAttribPointer(cardPos, 2, GLES20.GL_FLOAT, false, 16, cardQuad)
+        GLES20.glEnableVertexAttribArray(cardPos)
+        cardQuad.position(2)
+        GLES20.glVertexAttribPointer(cardTc, 2, GLES20.GL_FLOAT, false, 16, cardQuad)
+        GLES20.glEnableVertexAttribArray(cardTc)
+        GLES20.glUniform1i(cardSampler, 0)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(cardPos)
+        GLES20.glDisableVertexAttribArray(cardTc)
+    }
+
     // Frame pacing (battery): the compositor throttles live AA frames to [minFrameIntervalMs] (set
     // from the user's PowerMode) so we don't GPU-composite + hardware-encode + Wi-Fi-transmit more
     // often than needed. A frame that arrives too soon is coalesced (its texture is still latched)
@@ -104,6 +261,15 @@ class AaCompositor(private val log: (String) -> Unit) {
     @Volatile private var pendingFrame = false
     private var lastDrawMs = 0L
     @Volatile private var minFrameIntervalMs = 42L  // default 24 fps; overridden by setFrameCap()
+    // A2 · the dash isn't pulling (link dropped): hold the encoder input at ~1 fps until it is back.
+    @Volatile private var linkIdle = false
+    private fun frameInterval(): Long = if (linkIdle) 1_000L else minFrameIntervalMs
+
+    fun setLinkIdle(idle: Boolean) {
+        if (linkIdle == idle) return
+        linkIdle = idle
+        log("[COMPOSITOR] ${if (idle) "link idle — encoder input held at 1 fps" else "link back — frame cap ${1000 / minFrameIntervalMs}fps"}")
+    }
 
     // Keep-alive cadence. The tick is fast enough to promptly flush a coalesced trailing frame after
     // motion stops; the idle re-draw is deliberately slow — the bike only needs a frame every ~9s
@@ -252,6 +418,7 @@ class AaCompositor(private val log: (String) -> Unit) {
             } finally {
                 previewSurface = EGL14.EGL_NO_SURFACE
                 previewW = 0; previewH = 0
+                previewMirror = false
                 latch.countDown()
             }
         }
@@ -287,6 +454,12 @@ class AaCompositor(private val log: (String) -> Unit) {
      */
     fun mapCanvasToSource(cx: Int, cy: Int): Pair<Int, Int>? {
         if (vpW == 0 || vpH == 0 || srcW == 0 || srcH == 0) return null
+        if (liveBuild != null && cardUntil <= android.os.SystemClock.uptimeMillis()) {
+            // Custom dashboard on the dash: only a touch inside the Android Auto window goes to Android Auto.
+            if (!windowOn() || canvasW <= 0 || canvasH <= 0) return null
+            val place = windowPlacement(AaWindowLayout.window(canvasW, canvasH))
+            return AaWindowLayout.windowToSource(place, srcW, srcH, cx, cy)
+        }
         val rx = cx - vpX
         val ry = cy - vpY
         if (rx < 0 || ry < 0 || rx >= vpW || ry >= vpH) return null
@@ -409,6 +582,17 @@ class AaCompositor(private val log: (String) -> Unit) {
         }
     }
 
+    /**
+     * The dash is waiting on a frame request and nothing new arrived (static screen, or a single-app
+     * mirror whose app is not redrawing): paint the last picture again right now instead of waiting for
+     * the 2 s keep-alive. The encoder turns an unchanged picture into a tiny P-frame.
+     */
+    fun redrawNow() {
+        handler.post {
+            if (hasContent && (windowSurface != EGL14.EGL_NO_SURFACE || previewSurface != EGL14.EGL_NO_SURFACE)) drawFrame()
+        }
+    }
+
     /** Set the live-frame cap (frames/sec) from the user's [dev.zanderp.opencfmoto.PowerMode]. */
     fun setFrameCap(fps: Int) {
         val clamped = fps.coerceIn(10, 60)
@@ -423,10 +607,13 @@ class AaCompositor(private val log: (String) -> Unit) {
             return
         }
         hasContent = true
+        // Custom dashboard on the dash: the frame stays latched (decoder keeps flowing) but isn't drawn,
+        // unless the dashboard has an Android Auto window (then it is drawn at the usual frame cap).
+        if (liveBuild != null && cardUntil <= android.os.SystemClock.uptimeMillis() && !windowOn()) return
         // Throttle live frames to the power-mode cap. A too-soon frame is kept (texture already
         // latched above) and drawn by the keep-alive tick, so we cap the rate without losing motion.
         val idleMs = android.os.SystemClock.uptimeMillis() - lastDrawMs
-        if (idleMs >= minFrameIntervalMs) drawFrame() else pendingFrame = true
+        if (idleMs >= frameInterval()) drawFrame() else pendingFrame = true
     }
 
     /**
@@ -441,7 +628,7 @@ class AaCompositor(private val log: (String) -> Unit) {
         override fun run() {
             if (hasContent && (windowSurface != EGL14.EGL_NO_SURFACE || previewSurface != EGL14.EGL_NO_SURFACE)) {
                 val idleMs = android.os.SystemClock.uptimeMillis() - lastDrawMs
-                if (pendingFrame && idleMs >= minFrameIntervalMs) {
+                if (pendingFrame && idleMs >= frameInterval()) {
                     // Flush the last coalesced live frame so motion doesn't stall at the cap.
                     drawFrame()
                 } else if (idleMs >= IDLE_REDRAW_MS) {
@@ -476,6 +663,33 @@ class AaCompositor(private val log: (String) -> Unit) {
         // Black background (the letterbox bars).
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+        // Welcome / goodbye card: replaces the AA frame on the bike output while it lasts.
+        if (target === windowSurface && (cardUntil > android.os.SystemClock.uptimeMillis() || liveBuild != null)) {
+            drawCard(0, 0, canvasW, canvasH)
+            if (cardUntil <= android.os.SystemClock.uptimeMillis() && liveBuild != null && hasContent && windowOn()) drawAaWindow(0, 0, canvasW, canvasH)
+            EGLExt.eglPresentationTimeANDROID(eglDisplay, target, System.nanoTime())
+            EGL14.eglSwapBuffers(eglDisplay, target)
+            return
+        }
+
+        // 2.6 · the phone preview mirrors what the dash shows (dashboard, AA window, welcome cards) instead of
+        // raw Android Auto. Same bitmap/texture, scaled into the canvas-aspect rect of the preview.
+        if (target === previewSurface) {
+            val now = android.os.SystemClock.uptimeMillis()
+            val mirror = previewW > 0 && previewH > 0 && canvasW > 0 && canvasH > 0 && cardTex != 0 && cardProg != 0 &&
+                (cardUntil > now || liveBuild != null)
+            previewMirror = mirror
+            if (mirror) {
+                val r = AaWindowLayout.fit(AaWindowLayout.Box(0, 0, previewW, previewH), canvasW, canvasH)
+                val ry = previewH - r.y - r.h
+                drawCard(r.x, ry, r.w, r.h)
+                if (cardUntil <= now && liveBuild != null && hasContent && windowOn()) drawAaWindow(r.x, ry, r.w, r.h)
+                EGLExt.eglPresentationTimeANDROID(eglDisplay, target, System.nanoTime())
+                EGL14.eglSwapBuffers(eglDisplay, target)
+                return
+            }
+        }
 
         // FILL may compute a viewport taller/wider than the canvas (center-crop). Scissor so we
         // never paint outside the bike encoder surface.
@@ -512,6 +726,78 @@ class AaCompositor(private val log: (String) -> Unit) {
         // Monotonic presentation time so repeated (keep-alive) frames aren't dropped as duplicate PTS.
         EGLExt.eglPresentationTimeANDROID(eglDisplay, target, System.nanoTime())
         EGL14.eglSwapBuffers(eglDisplay, target)
+    }
+
+    /** The preview drew the dash mirror on its last frame (set on the GL thread). */
+    @Volatile private var previewMirror = false
+
+    /** Result of a touch on the phone preview while it mirrors the dash. */
+    class MirrorHit(val onAndroidAuto: Boolean, val x: Int, val y: Int)
+
+    /**
+     * A touch at ([vx],[vy]) on a preview view of [viewW]x[viewH] that mirrors the dash. Null: the preview is
+     * not mirroring (use the plain Android Auto mapping). Else: where it lands, either on Android Auto (source
+     * coords) or on the dashboard / a bar (x,y = canvas point). Outside the picture is also a dashboard hit
+     * with negative x.
+     */
+    fun previewHit(vx: Float, vy: Float, viewW: Int, viewH: Int): MirrorHit? {
+        if (!previewMirror || canvasW <= 0 || canvasH <= 0 || viewW <= 0 || viewH <= 0) return null
+        // A welcome / goodbye card is showing on the dash: touches do nothing (not Android Auto behind it).
+        if (cardUntil > android.os.SystemClock.uptimeMillis()) return MirrorHit(false, -1, -1)
+        val r = AaWindowLayout.fit(AaWindowLayout.Box(0, 0, viewW, viewH), canvasW, canvasH)
+        val rx = vx - r.x
+        val ry = vy - r.y
+        if (rx < 0f || ry < 0f || rx >= r.w || ry >= r.h) return MirrorHit(false, -1, -1)
+        val cx = (rx * canvasW / r.w).toInt()
+        val cy = (ry * canvasH / r.h).toInt()
+        val src = mapCanvasToSource(cx, cy)
+        return if (src != null) MirrorHit(true, src.first, src.second) else MirrorHit(false, cx, cy)
+    }
+
+    private fun windowOn(): Boolean = windowCached && liveBuild != null
+
+    /** Where the Android Auto picture goes in the dashboard's window: zoomed so its shortcut bar is cut off. */
+    private fun windowPlacement(win: AaWindowLayout.Box): AaWindowLayout.Placement {
+        val contentW = if (bufW > 0) (bufW * cropU).toInt() else win.w
+        val contentH = if (bufH > 0) (bufH * cropV).toInt() else win.h
+        return AaWindowLayout.placeZoomed(win, contentW, contentH, AaWindowLayout.bottomCropPct)
+    }
+
+    /** The latched Android Auto frame, aspect-fit into the dashboard's window (GL thread, target current). */
+    private fun drawAaWindow(rx: Int, ry: Int, rw: Int, rh: Int) {
+        if (canvasW <= 0 || canvasH <= 0) return
+        val place = windowPlacement(AaWindowLayout.window(canvasW, canvasH))
+        val clip = place.clip
+        val f = place.draw
+        // layout is top-left origin, GL viewports bottom-left; the rect is the canvas (or its scaled mirror)
+        val sx = rw.toFloat() / canvasW
+        val sy = rh.toFloat() / canvasH
+        val cxg = rx + (clip.x * sx).toInt()
+        val cyg = ry + ((canvasH - clip.y - clip.h) * sy).toInt()
+        val cwg = maxOf(1, (clip.w * sx).toInt())
+        val chg = maxOf(1, (clip.h * sy).toInt())
+        val gx = rx + (f.x * sx).toInt()
+        val gy = ry + ((canvasH - f.y - f.h) * sy).toInt()
+        val gw = maxOf(1, (f.w * sx).toInt())
+        val gh = maxOf(1, (f.h * sy).toInt())
+        GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
+        GLES20.glScissor(cxg, cyg, cwg, chg)   // what is visible: the zoomed picture is cut here
+        GLES20.glViewport(gx, gy, gw, gh)
+        GLES20.glUseProgram(program)
+        quad.position(0)
+        GLES20.glVertexAttribPointer(aPosition, 2, GLES20.GL_FLOAT, false, 16, quad)
+        GLES20.glEnableVertexAttribArray(aPosition)
+        quad.position(2)
+        GLES20.glVertexAttribPointer(aTexCoord, 2, GLES20.GL_FLOAT, false, 16, quad)
+        GLES20.glEnableVertexAttribArray(aTexCoord)
+        GLES20.glUniformMatrix4fv(uTexMatrix, 1, false, texMatrix, 0)
+        GLES20.glUniform2f(uCrop, cropU, cropV)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(aPosition)
+        GLES20.glDisableVertexAttribArray(aTexCoord)
+        GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
     }
 
     fun release() {
@@ -628,4 +914,10 @@ class AaCompositor(private val log: (String) -> Unit) {
         }
         return s
     }
+}
+
+/** A4 · pure rule (unit tested): draw the live dashboard only if what it shows changed, or it's due. */
+internal object LiveRedraw {
+    fun shouldDraw(sig: Any?, lastSig: Any?, msSinceLastDraw: Long, forced: Boolean, forceEveryMs: Long): Boolean =
+        forced || sig == null || sig != lastSig || msSinceLastDraw >= forceEveryMs
 }

@@ -124,10 +124,10 @@ class ServiceDiscoveryResponse
                 }.build()
             }.build())
 
-            // --- Navigation status (RideScreen AA): only when watch turn vibrations are on, so the
+            // --- Navigation status (ZTDash): only when watch turn vibrations or the next-turn arrow are on, so the
             //     default head-unit profile stays exactly what's been field-tested. Image codes only:
             //     AA then sends manoeuvre enums + distances (AapControlNav), no bitmaps. ---
-            if (dev.zanderp.opencfmoto.TurnHaptics.enabled) {
+            if (dev.zanderp.opencfmoto.NavFeed.advertise()) {
                 services.add(Control.Service.newBuilder().also { service ->
                     service.id = Channel.ID_NAV
                     service.navigationStatusService = Control.Service.NavigationStatusService.newBuilder().apply {
@@ -138,23 +138,23 @@ class ServiceDiscoveryResponse
             }
 
             return Control.ServiceDiscoveryResponse.newBuilder().apply {
-                make = "OpenCfMoto"
-                model = "MotoPlay"
+                make = "RideScreen"
+                model = "AA"
                 year = "2024"
                 vehicleId = "opencfmoto"
-                headUnitModel = "CFDL16-6GUV"
-                headUnitMake = "CFMoto"
+                headUnitModel = "AA"
+                headUnitMake = "RideScreen"
                 headUnitSoftwareBuild = "1"
                 headUnitSoftwareVersion = "0.1.0"
                 driverPosition = Control.DriverPosition.DRIVER_POSITION_LEFT
                 canPlayNativeMediaDuringVr = false
                 hideProjectedClock = false
-                setDisplayName("OpenCfMoto")
+                setDisplayName("RideScreen")
                 setHeadunitInfo(Common.HeadUnitInfo.newBuilder().apply {
-                    setHeadUnitMake("CFMoto")
-                    setHeadUnitModel("CFDL16-6GUV")
-                    setMake("OpenCfMoto")
-                    setModel("MotoPlay")
+                    setHeadUnitMake("RideScreen")
+                    setHeadUnitModel("AA")
+                    setMake("RideScreen")
+                    setModel("AA")
                     setYear("2024")
                     setVehicleId("opencfmoto")
                     setHeadUnitSoftwareBuild("1")

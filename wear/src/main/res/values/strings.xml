@@ -48,4 +48,5 @@
     <string name="status_error">● Connection problem</string>
     <string name="stop_confirm">Stop projecting to the dash?</string>
     <string name="stop_yes">Stop</string>
-</resources>
+    <string name="channel_heart">Heart rate</string>
+    <string name="heart_active">Heart rate for your ride</string></resources>

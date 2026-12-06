@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Part of RideScreen AA (fork of OpenCfMoto). Free software under the GNU AGPL v3 or later.
+// Part of ZTDash (fork of OpenCfMoto). Free software under the GNU AGPL v3 or later.
 package dev.zanderp.opencfmoto
 
 import android.content.ContentUris
@@ -179,7 +179,8 @@ object TripVideo {
 
     /** How the video should look (v2.3). */
     data class Look(val style: VideoStyle, val map: VideoMap, val cards: Boolean, val watermark: Boolean,
-                    /** v2.3: pieces moved in the preview. */ val layout: OverlayLayout = OverlayLayout())
+                    /** v2.3: pieces moved in the preview. */ val layout: OverlayLayout = OverlayLayout(),
+                    /** Data the rider wants in the picture (default: all). */ val fields: Set<VideoField> = VideoFields.ALL)
 
     /** Size of the first clip as it plays (rotation applied). */
     fun frameSize(clip: Clip): Pair<Int, Int> {
@@ -251,7 +252,7 @@ object TripVideo {
             val effects = ArrayList<androidx.media3.common.Effect>()
             if (highlights) effects += androidx.media3.effect.Presentation.createForWidthAndHeight(
                 w, h, androidx.media3.effect.Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP)
-            val overlayLook = TripLook(ctx, trip, title, look.style, look.map, streets, look.layout)
+            val overlayLook = TripLook(ctx, trip, title, look.style, look.map, streets, look.layout, look.fields)
             val shown = clip.copy(startMs = clip.startMs + offsetMs + piece.fromMs)
             // ×4 (19 Oct field test): the overlay's speed/clock ran out of step. Speed change first, then
             // the overlay, which scales the (sped-up) frame times back to ride time — correct whichever
@@ -295,7 +296,7 @@ object TripVideo {
 
     fun outputFile(ctx: Context) = File(File(ctx.cacheDir, "share").apply { mkdirs() }, "ridescreen-trip.mp4")
 
-    /** Copy the finished file into Movies/RideScreen AA. @return its gallery uri. */
+    /** Copy the finished file into Movies/ZTDash. @return its gallery uri. */
     fun publish(ctx: Context, trip: Trip, f: File, suffix: String = ""): Uri? = try {
         val name = madeName(trip) + suffix + ".mp4"
         val values = ContentValues().apply {
@@ -332,7 +333,8 @@ object TripVideo {
         override fun getBitmap(presentationTimeUs: Long): Bitmap {
             if (baseUs < 0) baseUs = presentationTimeUs
             val tMs = clip.startMs + ((presentationTimeUs - baseUs) / 1000L * timeScale).toLong()
-            val bucket = tMs / 500L
+            // Gauges move: redraw every 100 ms there (needles interpolate between OBD samples).
+            val bucket = tMs / (when (look.style) { VideoStyle.HUD -> 50L; VideoStyle.GAUGES -> 100L; else -> 500L })
             bmp?.let { if (bucket == lastBucket) return it }
             lastBucket = bucket
             val b = bmp ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp = it }

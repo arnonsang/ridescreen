@@ -12,6 +12,7 @@ import android.location.LocationManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -75,50 +76,73 @@ class GpxActivity : AppCompatActivity() {
             )
         } catch (_: Exception) { }
         val name = queryDisplayName(uri) ?: "track.gpx"
-        val dest = File(cacheDir, "gpx-import-${System.currentTimeMillis()}.gpx")
-        contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(dest).use { output -> input.copyTo(output) }
-        } ?: run {
-            Toast.makeText(this, "Could not read file", Toast.LENGTH_SHORT).show()
-            return@registerForActivityResult
-        }
-        val track = runCatching { GpxParser.parse(dest) }.getOrElse {
-            Toast.makeText(this, "Invalid GPX: ${it.message}", Toast.LENGTH_LONG).show()
-            dest.delete()
-            return@registerForActivityResult
-        }
-        if (track.points.isEmpty() && track.waypoints.isEmpty()) {
-            Toast.makeText(this, "GPX has no track points or waypoints", Toast.LENGTH_LONG).show()
-            dest.delete()
-            return@registerForActivityResult
-        }
-        cachedFile = dest
-        parsed = track
-        displayName = track.name.ifBlank { name }
-        offlineReady = false
-        val nav = GpxNav(track)
-        fileLabel.text = buildString {
-            append(displayName)
-            append("  ·  ${track.points.size} pts · ${track.waypoints.size} wpt")
-            if (nav.totalM > 0) {
-                append(" · ").append(GpxNav.formatDistance(nav.totalM, MapPrefs.units(this@GpxActivity)))
+        progressBar.isVisible = true
+        progressLabel.text = "Loading GPX…"
+        // Import (copy + regex parse + nav) is slow for big tracks: run it off the main thread so a
+        // large GPX cannot ANR the UI (Play report 6ce5b37e). UI state is posted back to the main thread.
+        kotlin.concurrent.thread(name = "gpx-import", isDaemon = true) {
+            val dest = File(cacheDir, "gpx-import-${System.currentTimeMillis()}.gpx")
+            val read = try {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(dest).use { output -> input.copyTo(output) }
+                } != null
+            } catch (_: Exception) {
+                false
+            }
+            if (!read) {
+                dest.delete()
+                runOnUiThread {
+                    progressBar.isVisible = false
+                    Toast.makeText(this, "Could not read file", Toast.LENGTH_SHORT).show()
+                }
+                return@thread
+            }
+            val track = runCatching { GpxParser.parse(dest) }.getOrElse {
+                dest.delete()
+                runOnUiThread {
+                    progressBar.isVisible = false
+                    Toast.makeText(this, "Invalid GPX: ${it.message}", Toast.LENGTH_LONG).show()
+                }
+                return@thread
+            }
+            if (track.points.isEmpty() && track.waypoints.isEmpty()) {
+                dest.delete()
+                runOnUiThread {
+                    progressBar.isVisible = false
+                    Toast.makeText(this, "GPX has no track points or waypoints", Toast.LENGTH_LONG).show()
+                }
+                return@thread
+            }
+            val nav = GpxNav(track)
+            runOnUiThread {
+                cachedFile = dest
+                parsed = track
+                displayName = track.name.ifBlank { name }
+                offlineReady = false
+                fileLabel.text = buildString {
+                    append(displayName)
+                    append("  ·  ${track.points.size} pts · ${track.waypoints.size} wpt")
+                    if (nav.totalM > 0) {
+                        append(" · ").append(GpxNav.formatDistance(nav.totalM, MapPrefs.units(this@GpxActivity)))
+                    }
+                }
+                projectBtn.isEnabled = true
+                findViewById<MaterialButton>(R.id.gpx_open_map).isEnabled = true
+                offlineBtn.isEnabled = track.points.isNotEmpty()
+                corridorBtn.isEnabled = track.points.isNotEmpty()
+                offlineTrackBtn.isEnabled = track.points.isNotEmpty() && !offlineBusy
+                corridorPois = emptyList()
+                progressLabel.text = "GPX ready — Open on map, or Project to bike when connected."
+                progressBar.isVisible = false
+                MapPlaces.pushHistory(
+                    this,
+                    MapPlace(displayName, track.points.first().lat, track.points.first().lon, "gpx", "GPX track"),
+                )
+                refreshLists()
+                LogBus.log("→ GPX loaded: $displayName (${track.points.size} points)")
+                Toast.makeText(this, "GPX loaded — tap Open GPX on map", Toast.LENGTH_LONG).show()
             }
         }
-        projectBtn.isEnabled = true
-        findViewById<MaterialButton>(R.id.gpx_open_map).isEnabled = true
-        offlineBtn.isEnabled = track.points.isNotEmpty()
-        corridorBtn.isEnabled = track.points.isNotEmpty()
-        offlineTrackBtn.isEnabled = track.points.isNotEmpty() && !offlineBusy
-        corridorPois = emptyList()
-        progressLabel.text = "GPX ready — Open on map, or Project to bike when connected."
-        progressBar.isVisible = false
-        MapPlaces.pushHistory(
-            this,
-            MapPlace(displayName, track.points.first().lat, track.points.first().lon, "gpx", "GPX track"),
-        )
-        refreshLists()
-        LogBus.log("→ GPX loaded: $displayName (${track.points.size} points)")
-        Toast.makeText(this, "GPX loaded — tap Open GPX on map", Toast.LENGTH_LONG).show()
     }
 
     private val importMapLauncher = registerForActivityResult(
@@ -477,6 +501,15 @@ class GpxActivity : AppCompatActivity() {
             R.id.gpx_circuit_60 to 60,
             R.id.gpx_circuit_100 to 100,
         )
+        findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.switch_pocket_dim).apply {
+            setOnCheckedChangeListener(null)
+            isChecked = AppSettings.pocketDim(this@GpxActivity)
+            setOnCheckedChangeListener { _, on -> AppSettings.setPocketDim(this@GpxActivity, on) }
+        }
+        findViewById<TextView>(R.id.pocket_dim_hint).setText(
+            if (android.provider.Settings.canDrawOverlays(this)) R.string.pocket_dim_hint
+            else R.string.pocket_dim_needs_permission,
+        )
         refreshOfflineControls()
         refreshOfflineList()
         corridorBtn.text = if (corridorPois.isEmpty()) {
@@ -772,7 +805,14 @@ class GpxActivity : AppCompatActivity() {
             text = getString(R.string.gpx_delete)
             textSize = 12f
             isEnabled = !offlineBusy
-            setOnClickListener { deleteOfflineArea(a) }
+            setOnClickListener {
+                com.google.android.material.dialog.MaterialAlertDialogBuilder(this@GpxActivity)
+                    .setTitle(R.string.safe_delete_offline_title)
+                    .setMessage(getString(R.string.safe_delete_confirm_msg, a.name))
+                    .setPositiveButton(R.string.gpx_delete) { _, _ -> deleteOfflineArea(a) }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            }
         })
         row.addView(actions)
         return row
@@ -967,8 +1007,7 @@ class GpxActivity : AppCompatActivity() {
                 if (offline.isNotEmpty()) {
                     showResults(offline)
                 } else {
-                    resultsBox.removeAllViews()
-                    Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+                    showSearchError(err) { runSearch() }
                 }
             } },
         )
@@ -1005,10 +1044,7 @@ class GpxActivity : AppCompatActivity() {
         OverpassClient.nearbyByTagAsync(
             chip.query, near.first, near.second,
             onResult = { list -> runOnUiThread { showResults(withDistance(list)) } },
-            onError = { err -> runOnUiThread {
-                resultsBox.removeAllViews()
-                Toast.makeText(this, err, Toast.LENGTH_LONG).show()
-            } },
+            onError = { err -> runOnUiThread { showSearchError(err) { runPoi(chip) } } },
         )
     }
 
@@ -1021,9 +1057,39 @@ class GpxActivity : AppCompatActivity() {
             })
             return
         }
+        selectedResultRow = null
         for (p in list) {
-            resultsBox.addView(placeRow(p, showFav = true, showMarker = true, showGo = true))
+            resultsBox.addView(placeRow(p, showFav = true, showMarker = true, showGo = true, selectable = true))
         }
+    }
+
+    /** This screen has no map view (the map lives in the dash/MapLibre screen), so selecting only highlights the row. */
+    private var selectedResultRow: View? = null
+
+    private fun selectResultRow(row: View) {
+        selectedResultRow?.background = null
+        val d = resources.displayMetrics.density
+        row.background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = 10 * d
+            setColor(0x33D1A955)
+            setStroke((2 * d).toInt(), ContextCompat.getColor(this@GpxActivity, R.color.brand_gold))
+        }
+        selectedResultRow = row
+    }
+
+    /** Persistent, translatable error in the results list with a Retry button. Raw error goes to LogBus only. */
+    private fun showSearchError(err: String, retry: () -> Unit) {
+        LogBus.log("[search] failed: $err")
+        selectedResultRow = null
+        resultsBox.removeAllViews()
+        resultsBox.addView(TextView(this).apply {
+            text = getString(R.string.ux_search_no_results_connection)
+            setTextColor(ContextCompat.getColor(this@GpxActivity, R.color.text_secondary))
+        })
+        resultsBox.addView(MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            text = getString(R.string.ux_retry)
+            setOnClickListener { retry() }
+        })
     }
 
     private fun refreshLists() {
@@ -1067,10 +1133,24 @@ class GpxActivity : AppCompatActivity() {
         unfav: Boolean = false,
         unmark: Boolean = false,
         place: MapPlace = display,
+        selectable: Boolean = false,
     ): LinearLayout {
+        val d = resources.displayMetrics.density
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 8, 0, 8)
+            if (selectable) {
+                val pad = (8 * d).toInt()
+                setPadding(pad, pad, pad, pad)
+                (layoutParams ?: LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+                )).also { lp ->
+                    (lp as? LinearLayout.LayoutParams)?.bottomMargin = (4 * d).toInt()
+                    layoutParams = lp
+                }
+                setOnClickListener { selectResultRow(this) }
+            } else {
+                setPadding(0, 8, 0, 8)
+            }
         }
         row.addView(TextView(this).apply {
             text = display.name
@@ -1129,10 +1209,17 @@ class GpxActivity : AppCompatActivity() {
                 text = getString(R.string.gpx_delete)
                 textSize = 12f
                 setOnClickListener {
-                    MapPlaces.deletePlace(this@GpxActivity, place)
-                    Toast.makeText(this@GpxActivity, getString(R.string.gpx_deleted), Toast.LENGTH_SHORT).show()
-                    refreshSettingsUi()
-                    refreshLists()
+                    com.google.android.material.dialog.MaterialAlertDialogBuilder(this@GpxActivity)
+                        .setTitle(R.string.safe_delete_place_title)
+                        .setMessage(getString(R.string.safe_delete_confirm_msg, place.name))
+                        .setPositiveButton(R.string.gpx_delete) { _, _ ->
+                            MapPlaces.deletePlace(this@GpxActivity, place)
+                            Toast.makeText(this@GpxActivity, getString(R.string.gpx_deleted), Toast.LENGTH_SHORT).show()
+                            refreshSettingsUi()
+                            refreshLists()
+                        }
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .show()
                 }
             })
         }

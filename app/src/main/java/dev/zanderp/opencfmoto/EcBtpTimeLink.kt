@@ -24,6 +24,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * Never scans. Never writes until the peer sends a valid EC-BTP frame (so Cardo / OBD / TPMS
  * that share `ffe0`/`fff0` stay silent). Off unless [AppSettings.bluetoothClockSync] is on.
+ *
+ * v2.5 experiment — one exception: a device whose NAME says it is the dash ([DashClock.nameLooksLikeDash],
+ * e.g. ZT851066) and that stays silent for [PUSH_AFTER_MS] gets ONE unsolicited SYNC_TIME (epoch + raw
+ * offset, the exact Carbit shape). Why: in Zontes riders' logs the BLE link opens and the dash never says a
+ * word, while Carbit's own `sendSyncTime()` is an unsolicited push, not a reply (MOTO-HUB's decompile notes,
+ * EcBtpClockLab). Same aim as the 00:00 work over Wi-Fi; the log says whether the clock was right after.
  */
 @SuppressLint("MissingPermission")
 internal class EcBtpTimeLink(
@@ -87,9 +93,11 @@ internal class EcBtpTimeLink(
         val label = runCatching { device.name }.getOrNull() ?: device.address
         val callback = object : BluetoothGattCallback() {
             private val proven = AtomicBoolean(false)
+            @Volatile private var connected = false
             @Volatile private var dataCharacteristic: BluetoothGattCharacteristic? = null
 
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                connected = newState == BluetoothProfile.STATE_CONNECTED
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     if (closed.get()) {
                         runCatching { gatt.disconnect() }
@@ -112,6 +120,20 @@ internal class EcBtpTimeLink(
                 dataCharacteristic = characteristic
                 subscribe(gatt, characteristic)
                 log("[EC-BTP] listening to $label")
+                // Zontes dash names only (ZT851066 style): "ZT"/"QJ"/"MLN" markers elsewhere could match a
+                // stranger's intercom or OBD that shares ffe0/fff0, and we never write to those.
+                if (ZONTES_DASH_NAME.matches(label)) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                        if (closed.get() || proven.get() || !connected) return@postDelayed
+                        val target = dataCharacteristic ?: return@postDelayed
+                        val push = EcBtpProtocol.syncTimeReply(now().time, zone().rawOffset)
+                        val written = runCatching {
+                            gatt.writeCharacteristic(target, push, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                        }.getOrNull()
+                        log("[EC-BTP] $label silent for ${PUSH_AFTER_MS / 1000} s — pushed SYNC_TIME once " +
+                            "(Carbit shape, ${push.size}B, result=$written). Check the dash clock.")
+                    }, PUSH_AFTER_MS)
+                }
             }
 
             override fun onCharacteristicChanged(
@@ -188,6 +210,8 @@ internal class EcBtpTimeLink(
     }
 
     private companion object {
+        const val PUSH_AFTER_MS = 4_000L
+        val ZONTES_DASH_NAME = Regex("^ZT[0-9A-Za-z]{4,}(-le)?$", RegexOption.IGNORE_CASE)
         val SERVICE_UUIDS = listOf(
             UUID.fromString("00001c00-d102-11e1-9b23-000efb0000b2"),
             UUID.fromString("0000474d-0000-1000-8000-00805f9b34fb"),

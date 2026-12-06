@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Part of RideScreen AA (fork of OpenCfMoto). Free software under the GNU AGPL v3 or later.
+// Part of ZTDash (fork of OpenCfMoto). Free software under the GNU AGPL v3 or later.
 package dev.zanderp.opencfmoto.wear
 
 import android.content.Context

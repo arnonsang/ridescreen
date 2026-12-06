@@ -46,6 +46,8 @@ object WearBridge {
     const val PATH_TURN = "/ocm/turn"
     const val PATH_PARKED = "/ocm/parked"
     const val PATH_TILE = "/ocm/tile"
+    /** Phone to watch while a trip is recorded: "on" (every minute) / "off"; the watch keeps the heart-rate sensor on. */
+    const val PATH_HR = "/ocm/hr"
     /** 🆘 Crash alarm: phone → watch "start:<s>" / "stop" / "sent"; watch → phone "ok". */
     const val PATH_CRASH = "/ocm/crash"
     private const val TILE_EVERY_MS = 60_000L
@@ -93,6 +95,9 @@ object WearBridge {
         }
         val dropTooLong = phase == Phase.WAITING_FOR_BIKE ||
             (reconnectingSince > 0L && now - reconnectingSince > RIDE_END_AFTER_DROP_MS)
+        // While the dash link is up, remember where the bike is: the ride is only declared over
+        // 45 s after the link drops, and by then the rider has walked away from the bike.
+        if (phase == Phase.STREAMING) try { Parking.noteWhileLinked(ctx) } catch (_: Exception) {}
         val active = phase == Phase.STREAMING || (sessionActive && phase.busy && !dropTooLong)
         if (active && sessionActive) rememberRide()
         // Tile / complication on the watch: a summary about once a minute while riding.
@@ -119,6 +124,7 @@ object WearBridge {
             return
         }
         when (event.path) {
+            "/ocm/heart" -> HeartRateStore.receive(ctx.applicationContext, text)
             // Watch in ambient mode: one snapshot, no 1 Hz stream.
             PATH_SUB -> if (text == "once") main.post { subscriber = event.sourceNodeId; sendStats(ctx.applicationContext) } else main.post {
                 val first = subscriber == null || SystemClock.elapsedRealtime() > leaseUntil
@@ -149,6 +155,7 @@ object WearBridge {
             }
             WearTrips.PATH_TRIPS -> WearTrips.sendList(ctx.applicationContext, event.sourceNodeId, text)
             WearTrips.PATH_TRIPMAP -> WearTrips.sendMap(ctx.applicationContext, text, event.sourceNodeId)
+            WearLock.PATH_LOCK -> WearLock.handle(ctx.applicationContext, event.sourceNodeId, text)
         }
     }
 
@@ -221,6 +228,12 @@ object WearBridge {
             // one-off /ocm/parked message got lost.
             o.put("park", Parking.json(Parking.get(ctx)))
         }
+        // v2.5: the watch shows "Lock" during a ride (lock ends the trip), only if the keyless lock is set up.
+        // Sent in every snapshot, ride or idle, so the watch always has the current answer.
+        val lockOk = WearLock.available(ctx)
+        o.put("lock", lockOk)
+        // Diagnosis (14 Nov: no Lock button on the watch): one line per 10 min says what the watch was told.
+        LogBus.logThrottled("wear-lock-flag", "[WEAR] snapshot to the watch: keyless lock available=$lockOk", 10 * 60_000L)
         putInfo(ctx, o)
         return o.toString()
     }

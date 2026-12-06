@@ -34,6 +34,8 @@ data class QrData(
     val modelId: String?,
     val sn: String?,
     val channel: String?,
+    /** `ip=` from the QR (some dashes print the address of their group owner). Null when absent. */
+    val ip: String? = null,
 ) {
     val supportsAp: Boolean get() = (action and 1) != 0 || (action and 2) != 0
     val supportsP2p: Boolean get() = (action and 8) != 0
@@ -70,7 +72,7 @@ data class QrData(
                 val name = q["name"]?.takeIf { it.isNotBlank() } ?: "ZT_${mac!!.replace(":", "")}"
                 return QrData(
                     ssid = name, pwd = "", auth = q["auth"], mac = mac, name = name, action = action,
-                    modelId = q["modelid"], sn = q["sn"], channel = q["channel"],
+                    modelId = q["modelid"], sn = q["sn"], channel = q["channel"], ip = q["ip"]?.trim()?.ifBlank { null },
                 )
             }
             if (ssid.isEmpty() && !phoneHotspot) return null
@@ -88,6 +90,7 @@ data class QrData(
                 modelId = q["modelid"],
                 sn = q["sn"],
                 channel = q["channel"],
+                ip = q["ip"]?.trim()?.ifBlank { null },
             )
         }
 
@@ -247,33 +250,43 @@ data class QrData(
         /**
          * Hint for failed scans (vehicle-info QR, app-download QR, etc.) — not a pairing code.
          */
-        fun parseFailureHint(raw: String): String? {
+        /**
+         * The keyless (PKE) pairing QR — `125;010;<id>;<hex>;…` from the dash's Information screen —
+         * carries key material. Riders sometimes scan it by mistake in the bike scanner.
+         */
+        fun isKeylessPairingQr(raw: String): Boolean {
             val t = raw.trim()
-            when {
+            return !t.contains("ssid=", ignoreCase = true) && !t.contains("://") && t.count { it == ';' } >= 5
+        }
+
+        /** What the log may show of a scanned QR: never the keyless pairing QR's fields. */
+        fun loggableRaw(raw: String): String =
+            if (isKeylessPairingQr(raw)) "keyless pairing QR (${raw.trim().split(';').size} fields, not logged)" else raw
+
+        /** Localized hint resource for a QR that is not the dash pairing QR, or null when unknown. */
+        fun parseFailureHint(raw: String): Int? {
+            val t = raw.trim()
+            return when {
+                isKeylessPairingQr(t) -> R.string.qr_hint_keyless
                 t.contains("motomorini.com", ignoreCase = true) &&
-                    !t.contains("Wifi=", ignoreCase = true) ->
-                    return "Moto Morini QR has no Wifi= field — open the phone-link / MotoFun QR on the dash"
+                    !t.contains("Wifi=", ignoreCase = true) -> R.string.qr_hint_morini_no_wifi
                 Regex("""(?i)^code:.*engine:.*vin:""").containsMatchIn(t) ||
                     t.contains("color:", ignoreCase = true) && t.contains("vin:", ignoreCase = true) ->
-                    return "that QR is bike info (color/VIN), not Wi‑Fi pairing — open MotoPlay / EasyConnect / MotoFun QR"
+                    R.string.qr_hint_bike_info
                 t.contains("carbit.com", ignoreCase = true) &&
-                    t.contains("downsdk", ignoreCase = true) ->
-                    return "that is the Carbit app-download QR, not pairing — open MotoPlay / EasyConnect so the Wi-Fi QR (SSID + password) stays on screen"
+                    t.contains("downsdk", ignoreCase = true) -> R.string.qr_hint_carbit_download
                 t.contains("carbit.com", ignoreCase = true) &&
                     !t.contains("ssid=", ignoreCase = true) &&
                     (t.contains("action=128", ignoreCase = true) || t.contains("bm=", ignoreCase = true)) ->
-                    return "this dash joins your phone hotspot — turn on Android hotspot with the SSID/password shown on the dash, then Connect"
-                Regex("""(?i)^CARBIT[0-9A-F]{12}$""").containsMatchIn(t) ->
-                    return "Carbit ID QR — enable Android hotspot with the SSID/password on the dash, then Connect"
+                    R.string.qr_hint_hotspot
+                Regex("""(?i)^CARBIT[0-9A-F]{12}$""").containsMatchIn(t) -> R.string.qr_hint_carbit_id
                 t.contains("thinkerride.com", ignoreCase = true) ||
                     t.contains("kove", ignoreCase = true) && t.contains("download", ignoreCase = true) ||
-                    t.contains("KOVE APP", ignoreCase = true) ->
-                    return "Kove/Thinkerride — need the SoftAP pairing QR (SSID+password on the dash, or g.thinkerride.com?SSID&PWD&ap=1). Garage → enter SSID/pwd if the QR is only “download KOVE APP”"
+                    t.contains("KOVE APP", ignoreCase = true) -> R.string.qr_hint_kove
                 t.startsWith("http", ignoreCase = true) &&
                     !t.contains("ssid=", ignoreCase = true) &&
-                    !t.contains("Wifi=", ignoreCase = true) ->
-                    return "URL QR without ssid/pwd — need the dash pairing QR (Carbit / EasyConnect / MotoFun / Thinkerride SoftAP), or enable phone hotspot if the dash asks for it"
-                else -> return null
+                    !t.contains("Wifi=", ignoreCase = true) -> R.string.qr_hint_url_no_wifi
+                else -> null
             }
         }
 

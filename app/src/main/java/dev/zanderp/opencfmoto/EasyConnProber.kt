@@ -77,6 +77,7 @@ class EasyConnProber(
         // previously left idle, which is what triggered the ~7s 800NK flap.
         it.onPxcChannelSelected = { sock, label -> startCtrlHeartbeat(sock, label) }
         it.onResyncRequested = { reason -> forceResync(reason) }
+        it.onDashButton = { body -> DashButtons.onFrame(context, body, log) }
     }
 
     /**
@@ -87,6 +88,7 @@ class EasyConnProber(
     fun requestClockResync(): Boolean {
         if (!running || synchronized(activeClients) { activeClients.isEmpty() }) return false
         ClockLab.resyncGaveUp = false
+        PxcHandshake.onManualResync()
         ClockLab.resyncBusyUntil = android.os.SystemClock.elapsedRealtime() +
             PxcHandshake.RESYNC_BUSY_GRACE_MS
         ConnectionState.refresh()
@@ -100,7 +102,9 @@ class EasyConnProber(
         log("[RESYNC] $reason — closing ${socks.size} bike socket(s); reconnect will re-probe")
         for (s in socks) try { s.close() } catch (_: Exception) {}
     }
-    private val servers = ArrayList<ServerSocket>()
+    /** Copy-on-write: the heartbeat logger reads it while start/stop add and clear it (2.3 crash:
+     *  IndexOutOfBounds in ec-hb; locking only the reader didn't help, the writers never locked). */
+    private val servers = java.util.concurrent.CopyOnWriteArrayList<ServerSocket>()
     private var multicastLock: WifiManager.MulticastLock? = null
     private var heartbeatThread: Thread? = null
     /** One heartbeat thread per live :10922 channel socket (CAR_CTRL + CAR_DATA). */
@@ -114,6 +118,14 @@ class EasyConnProber(
     @Volatile private var negH = 384
     @Volatile private var framesSent = 0
     @Volatile private var lastFrameAt = 0L
+    // [PULL] report: dash requests and our answers per 5 s window, plus encoder counters.
+    private var pullWindowAt = 0L
+    private var pullRequests = 0
+    private var pullSent = 0
+    private var pullEmpty = 0
+    /** Frame requests answered by re-painting the last picture (static screen). */
+    private var idleKicks = 0
+    private var pullStats0: LongArray? = null
     /** SoftAP Yunmo path (MOTOMORINI / X-Cape 1200) when EasyConn never answers. */
     private var yunmo: YunmoLink? = null
 
@@ -175,6 +187,7 @@ class EasyConnProber(
             log("already running — forcing PXC restart for clean mode switch")
             stop()
         }
+        RivalClient.portsHeld = false
         probed = false
         framesSent = 0
         lastFrameAt = 0L
@@ -250,9 +263,13 @@ class EasyConnProber(
         // and the bike connects back to IT, not us). Probing anyway is pointless: no media server means
         // no frames and a blank dash. Fail fast with an actionable message instead of failing silently.
         if (bindConflict) {
-            log("!! link ports are held by another app (usually the official CFMoto/EasyConnect app). " +
-                "Close it (force-stop) and reconnect — OpenCfMoto needs ports ${LISTEN_PORTS.toList()}.")
-            ConnectionState.set(Phase.ERROR, "close the official CFMoto app, then reconnect")
+            // Name the app that most likely holds them (MOTO-HUB does the same): a Zontes rider was told "CFMoto".
+            val holders = try { RivalClient.installedLabels(context) } catch (_: Exception) { emptyList() }
+            val who = holders.joinToString(", ").ifEmpty { "the official CFMoto/Zontes/Carbit app" }
+            log("!! link ports are held by another app (installed official apps: ${holders.joinToString(", ").ifEmpty { "none found" }}). " +
+                "Close it (force-stop) and reconnect — ZTDash needs ports ${LISTEN_PORTS.toList()}.")
+            RivalClient.portsHeld = true
+            ConnectionState.set(Phase.ERROR, "close $who, then reconnect")
             stop()
             return
         }
@@ -334,6 +351,8 @@ class EasyConnProber(
 
     fun stop() {
         running = false
+        offered = null
+        P2pClientDiscovery.stop("PXC flow stopped")
         probed = false
         everConnected = false
         reprobing = false
@@ -421,7 +440,16 @@ class EasyConnProber(
     private fun discoverAndProbe(bikeIp: Inet4Address, myIp: Inet4Address, network: Network?) {
         BikeWifi.rebindProcessToBike(context)
 
-        val nsd = EasyConnDiscovery.discoverNsd(context, log)
+        // Wi‑Fi Direct client (350E): the early discovery already runs mDNS IPv4 + :10930 in parallel, like the
+        // official app. Use what it found first; the system NSD never heard the dash on a Wi‑Fi Direct group.
+        val early = P2pClientDiscovery.isActive
+        offered?.let { probeOffered(it) }
+        if (probed || !running) return
+
+        val nsd = if (early) {
+            log("[DISC] system NSD skipped — early mDNS IPv4 discovery is running on this group")
+            null
+        } else EasyConnDiscovery.discoverNsd(context, log)
         if (!running) return
         if (nsd != null) {
             probeTarget(nsd.host, nsd.port, myIp, network, attempts = 3)
@@ -439,6 +467,12 @@ class EasyConnProber(
 
         // Classic wake port on the SoftAP / P2P gateway.
         probeTarget(bikeIp, BIKE_PROBE_PORT, myIp, network, attempts = 5)
+        if (probed || !running) return
+
+        // Wi‑Fi Direct client (350D/350E): the dash can take over 30 s to open EasyConn after the group
+        // forms. Keep the group and wait for the early discovery (mDNS + :10930 every second) instead of
+        // declaring "EasyConn offline", which made riders tap Connect and restart the whole wait.
+        if (early) waitForEarlyDiscovery()
         if (probed || !running) return
 
         // Peer alive but :10930 closed (common on Morini SoftAP) — scan nearby ports.
@@ -474,7 +508,7 @@ class EasyConnProber(
                     "off or allow LAN — not treating as hard VPN error (bind still works).")
             } else {
                 log(
-                    "!! SoftAP is up but EasyConn never answered (NSD empty, :$BIKE_PROBE_PORT " +
+                    "!! bike link is up (Wi‑Fi or Wi‑Fi Direct) but EasyConn never answered (NSD empty, :$BIKE_PROBE_PORT " +
                         "refused, nearby ports quiet) and Yunmo :${YunmoFrame.DEFAULT_PORT} also failed. " +
                         "Keep Nav QR open on the dash. If this is Kove/Thinkerride, check " +
                         "[DISC] thinkerride-scan in Share Logs.",
@@ -485,6 +519,29 @@ class EasyConnProber(
                 )
             }
         }
+    }
+
+    /**
+     * Wait while [P2pClientDiscovery] is still looking; its finds reach [offerEndpoint], which probes
+     * them on its own thread. Shows "waiting for the dash" instead of an error meanwhile.
+     */
+    private fun waitForEarlyDiscovery() {
+        ConnectionState.set(Phase.PXC_CONNECTING, context.getString(R.string.conn_detail_waiting_dash))
+        log("[P2P-WAIT] :$BIKE_PROBE_PORT still closed ${P2pClientDiscovery.elapsedText()} s after the group formed — " +
+            "keeping the group and waiting up to ${P2pClientDiscovery.MDNS_WINDOW_MS / 1000} s")
+        var lastLog = System.currentTimeMillis()
+        while (running && !probed && P2pClientDiscovery.isActive) {
+            Thread.sleep(250)
+            val now = System.currentTimeMillis()
+            if (now - lastLog >= 10_000) {
+                lastLog = now
+                log("[P2P-WAIT] still waiting for the dash (${P2pClientDiscovery.elapsedText()} s since the group formed)")
+            }
+        }
+        // An endpoint found at the very end may still be being greeted on the offer thread.
+        if (!probed && running) synchronized(offerLock) {}
+        log(if (probed) "[P2P-WAIT] linked ${P2pClientDiscovery.elapsedText()} s after the group formed"
+            else "[P2P-WAIT] gave up after ${P2pClientDiscovery.elapsedText()} s — falling back to the port scan")
     }
 
     /** Try MOTOMORINI Yunmo TCP after EasyConn discovery fails. */
@@ -528,6 +585,7 @@ class EasyConnProber(
         myIp: Inet4Address,
         network: Network?,
         attempts: Int,
+        packageName: String? = null,
     ) {
         var attempt = 0
         while (running && attempt < attempts && !probed) {
@@ -541,8 +599,9 @@ class EasyConnProber(
                 sock.connect(InetSocketAddress(host, port), 3000)
                 sock.soTimeout = 5000
 
-                val json = JSONProbe()
-                log("[PROBE] -> MDNS_RESPOND (0x70000010) $json")
+                val json = JSONProbe(packageName)
+                log("[PROBE] -> MDNS_RESPOND (0x70000010) $json" +
+                    if (packageName != null) " (package announced by the dash)" else "")
                 PxcFrame(PxcFrame.CMD_MDNS_RESPOND, json.toByteArray(Charsets.UTF_8))
                     .write(sock.getOutputStream())
 
@@ -584,7 +643,13 @@ class EasyConnProber(
      * Falls back to process-bound / local bike IPv4 if no Network handle is available.
      * Throws [VpnBypassBlockedException] on EPERM (VPN kill-switch) — do not retry.
      */
-    private fun openOnBikeNetwork(network: Network?, myIp: Inet4Address): Socket {
+    private fun openOnBikeNetwork(captured: Network?, myIp: Inet4Address): Socket {
+        val network = BikeWifi.liveNetworkFor(captured)
+        if (captured != null && network == null) {
+            log("[PROBE] bike network $captured is gone (waiting to re-join) — not pinning to it")
+        } else if (captured != null && network != captured) {
+            log("[PROBE] bike network replaced: $captured → $network")
+        }
         if (network != null) {
             try {
                 val s = network.socketFactory.createSocket()
@@ -627,8 +692,43 @@ class EasyConnProber(
         return s
     }
 
-    private fun JSONProbe(): String =
-        "{\"phoneType\":\"Android\",\"packageName\":\"$SPOOFED_PACKAGE\"}"
+    private fun JSONProbe(packageName: String? = null): String =
+        "{\"phoneType\":\"Android\",\"packageName\":\"${packageName ?: SPOOFED_PACKAGE}\"}"
+
+    // ── v2.4 test · early discovery on a Wi‑Fi Direct group (350E, QR action=8): see P2pClientDiscovery
+
+    @Volatile private var offered: P2pClientDiscovery.Endpoint? = null
+    private val offerLock = Any()
+
+    /**
+     * An endpoint the early discovery found (mDNS IPv4 answer, or :10930 open). Probed at once when the
+     * listening ports are up, otherwise held until [discoverAndProbe] starts. The dash's `packagename`
+     * goes into the greeting; if the dash refuses it, the default package is tried once.
+     */
+    fun clearOffered() { offered = null }
+
+    fun offerEndpoint(ep: P2pClientDiscovery.Endpoint) {
+        offered = ep
+        if (!running || probed) {
+            log("[DISC] early result ${ep.host.hostAddress}:${ep.port} (${ep.source}) held for the PXC flow")
+            return
+        }
+        thread(name = "ec-offer", isDaemon = true) { probeOffered(ep) }
+    }
+
+    private fun probeOffered(ep: P2pClientDiscovery.Endpoint) {
+        synchronized(offerLock) {
+            val my = myIp ?: return
+            if (!running || probed) return
+            log("[DISC] probing ${ep.host.hostAddress}:${ep.port} (${ep.source}) " +
+                "packagename=${ep.packageName ?: "-"} → greeting with ${ep.packageName ?: SPOOFED_PACKAGE}")
+            probeTarget(ep.host, ep.port, my, network, attempts = 2, packageName = ep.packageName)
+            if (!probed && running && ep.packageName != null && ep.packageName != SPOOFED_PACKAGE) {
+                log("[DISC] dash refused its own package name — trying the default ($SPOOFED_PACKAGE) once")
+                probeTarget(ep.host, ep.port, my, network, attempts = 1)
+            }
+        }
+    }
 
     private fun spawnAccept(port: Int, server: ServerSocket) =
         thread(name = "ec-accept-$port", isDaemon = true) {
@@ -637,6 +737,7 @@ class EasyConnProber(
                     if (running) log("[:$port] accept ended: ${e.message}"); break
                 }
                 log("[:$port] <<< bike connected from ${client.remoteSocketAddress}")
+                P2pClientDiscovery.stop("the dash connected back")
                 everConnected = true
                 if (port != PORT_PXC_CTRL) { mediaSeen = true; controlOnlySessions = 0 }
                 reconnectAttempts = 0            // a fresh connection resets the retry budget
@@ -800,6 +901,25 @@ class EasyConnProber(
                 val wantEncoder = if (body.size >= 12) cfg.getInt(8) else 2
                 val supportExtend = if (body.size >= 30) body[29] else 0
                 log("[$tag] REQ_CONFIG_CAPTURE w=$w h=$h fps=$fps wantEncoder=$wantEncoder ext=$supportExtend len=${body.size}")
+                val askedAt = android.os.SystemClock.elapsedRealtime()
+                val (rw, rh) = handshake.profile.roundCaptureDimensions(w, h)
+                negW = rw
+                negH = rh
+                // Reply FIRST, then set up the encoder. The dash waits for this reply before it opens :10920
+                // and asks for the time; every ms spent here before replying pushes its QUERY_TIME later, and
+                // past ~2 s the dash shows 00:00. Starting the encoder first (200-590 ms since build 521, vs
+                // 56-172 ms in 451/458) made 00:00 frequent (logs 6-25 Nov: correlation 0.91). The reply only
+                // needs the rounded size. The next request on this socket (REQ_RV_DATA_START, ~0.5 s later) is
+                // read by this same thread after configureBikeCanvas returns, so frames never start early.
+                // RLY_RV_CONFIG_CAPTURE (17): encoder(i32) | width&~15(s16) | height&~15(s16) | ext(byte)
+                val rly = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
+                rly.putInt(0, if (wantEncoder == 0) 2 else wantEncoder)
+                rly.putShort(4, negW.toShort())
+                rly.putShort(6, negH.toShort())
+                rly.put(8, supportExtend)
+                sendReqBase(out, 17, rly.array())
+                log("[$tag] → RLY_CONFIG_CAPTURE(17) encoder=${if (wantEncoder==0) 2 else wantEncoder} w=$negW h=$negH " +
+                    "(${android.os.SystemClock.elapsedRealtime() - askedAt} ms after the request)")
                 // Learn this dash's shape so an unknown bike auto-picks the right AA orientation next time.
                 if (w > 0 && h > 0) {
                     val ssid = BikeMemory.lastQr(context)?.ssid
@@ -811,20 +931,11 @@ class EasyConnProber(
                             "but AA is ${if (aaPortrait) "portrait" else "landscape"} — reconnect once to auto-apply the right orientation")
                     }
                 }
-                val (rw, rh) = handshake.profile.roundCaptureDimensions(w, h)
-                negW = rw
-                negH = rh
                 // If Android Auto is the source (shared pipeline), size its encoder + letterbox
                 // compositor to this bike canvas now — before the bike starts pulling frames (112/114).
+                val setupAt = android.os.SystemClock.elapsedRealtime()
                 AaVideoBridge.pipeline?.configureBikeCanvas(negW, negH)
-                // RLY_RV_CONFIG_CAPTURE (17): encoder(i32) | width&~15(s16) | height&~15(s16) | ext(byte)
-                val rly = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
-                rly.putInt(0, if (wantEncoder == 0) 2 else wantEncoder)
-                rly.putShort(4, negW.toShort())
-                rly.putShort(6, negH.toShort())
-                rly.put(8, supportExtend)
-                log("[$tag] → RLY_CONFIG_CAPTURE(17) encoder=${if (wantEncoder==0) 2 else wantEncoder} w=$negW h=$negH")
-                sendReqBase(out, 17, rly.array())
+                log("[$tag] video set up for the bike canvas in ${android.os.SystemClock.elapsedRealtime() - setupAt} ms (after the reply)")
             }
             48 -> { // REQ_GET_VERSION → 49 (two LE ints: version, subVersion=1) per ctrl thread
                 log("[$tag] REQ_GET_VERSION → RLY 49")
@@ -863,11 +974,29 @@ class EasyConnProber(
                 // initial IDR is already gone from the queue, so without this the dash starts mid-GOP
                 // on a P-frame and stays black. See VideoPipeline.onBikeDataStart().
                 video?.onBikeDataStart()
+                pullWindowAt = 0L
                 log("[$tag] → RLY 113")
                 sendReqBase(out, 113, null)
             }
             114 -> { // REQ_RV_DATA_NEXT — bike pulling a frame (data socket); send one access unit raw
-                val frame = video?.pollFrame(1500)
+                pullRequests++
+                // Never leave a request unanswered: an unanswered 114 stalls the dash until its own
+                // media-socket timeout and it drops the link (mirror of a still app, 350E field logs).
+                // If nothing is queued within 0.7 s, re-paint the last picture and wait up to 0.8 s more
+                // (1.5 s in all, as before).
+                val vp = video
+                var frame = vp?.pollFrame(700)
+                if (frame == null && vp != null) {
+                    vp.kickIdleFrame()
+                    frame = vp.pollFrame(800)
+                    if (frame != null) {
+                        idleKicks++
+                        if (idleKicks <= 3 || idleKicks % 50 == 0)
+                            log("[$tag] REQ_RV_DATA_NEXT(114): nothing queued — re-sent the last picture (${idleKicks}× so far)")
+                    }
+                }
+                if (frame == null) pullEmpty++ else pullSent++
+                reportPull()
                 if (frame == null) {
                     log("[$tag] REQ_RV_DATA_NEXT(114): no frame ready")
                 } else {
@@ -888,6 +1017,31 @@ class EasyConnProber(
     }
 
     /**
+     * Every 5 s: how many frames the dash asked for and got, what the encoder produced and dropped.
+     * On the Zontes 350D/350E (channel 21313) the encoder is then fed at the measured pull rate + 2.
+     */
+    private fun reportPull() {
+        val v = video ?: return
+        val now = System.currentTimeMillis()
+        if (pullWindowAt == 0L) { pullWindowAt = now; pullStats0 = v.pullStats(); return }
+        val span = now - pullWindowAt
+        if (span < 5_000) return
+        val s1 = v.pullStats()
+        val s0 = pullStats0 ?: s1
+        val secs = span / 1000.0
+        val pullFps = pullRequests / secs
+        val fmt = { x: Double -> String.format(java.util.Locale.US, "%.1f", x) }
+        log("[PULL] ${fmt(secs)} s: dash asked ${pullRequests} (${fmt(pullFps)}/s), sent $pullSent, empty $pullEmpty · " +
+            "encoder made ${s1[0] - s0[0]} (${s1[1] - s0[1]} keyframes), dropped ${s1[2] - s0[2]}, queued ${s1[3]}")
+        val channel = handshake.lastClientInfo?.optString("channel")?.trim().orEmpty()
+        if (channel == PxcHandshake.ZONTES_350E_CHANNEL && pullRequests > 0) {
+            v.setPullCap((Math.round(pullFps).toInt() + 2).coerceIn(5, 30))
+        }
+        pullWindowAt = now; pullStats0 = s1
+        pullRequests = 0; pullSent = 0; pullEmpty = 0
+    }
+
+    /**
      * Dash touchscreen event (PXC media cmdType 32, 18-byte body, little-endian):
      *   action u16 @0 (2=DOWN, 3=MOVE, 1=UP) | x u16 @2 | y u16 @4 | pointerId u16 @6 | timestamp u32 @8 | …
      * Coordinates are in the bike canvas we negotiated ([negW]x[negH]). Y is u16 at @4; pointerId is
@@ -896,6 +1050,7 @@ class EasyConnProber(
      * AaInput's 0=DOWN/1=UP/2=MOVE.
      */
     private fun handleTouch(tag: String, body: ByteArray) {
+        PxcHandshake.noteTouch { log(it) }
         if (body.size < 8) { log("[$tag] touch frame too short (${body.size}b)"); return }
         val b = ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN)
         val rawAction = b.getShort(0).toInt() and 0xFFFF
@@ -1147,12 +1302,16 @@ class EasyConnProber(
             while (running) {
                 try { Thread.sleep(5000) } catch (_: InterruptedException) { break }
                 i++
-                val yFrames = yunmo?.framesSent ?: 0
-                log(
-                    "hb#$i probed=$probed video=${video != null} framesSent=$framesSent" +
-                        (if (yFrames > 0 || yunmo != null) " yunmoFrames=$yFrames" else "") +
-                        " openServers=${servers.count { !it.isClosed }}",
-                )
+                // Another thread may be closing the servers list (2.3 crash: IndexOutOfBounds in ec-hb).
+                try {
+                    val yFrames = yunmo?.framesSent ?: 0
+                    val open = servers.count { !it.isClosed }
+                    log(
+                        "hb#$i probed=$probed video=${video != null} framesSent=$framesSent" +
+                            (if (yFrames > 0 || yunmo != null) " yunmoFrames=$yFrames" else "") +
+                            " openServers=$open",
+                    )
+                } catch (_: Exception) {}
             }
         }
     }

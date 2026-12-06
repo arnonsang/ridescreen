@@ -13,53 +13,49 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
-import com.google.android.material.card.MaterialCardView
 
 /**
- * Settings page navigation: a sticky row of section chips above the long Setup scroll, the
- * everyday sections first, and the expert ones (bike profile, clock lab, Wi‑Fi & logs, supported
- * bikes) folded under "Advanced". Only re-arranges the existing cards, so every setting keeps its
- * own wiring in [SetupActivity]. The "Getting started" steps stay first.
+ * Settings page navigation (full Settings screen only, not a single hub section): a sticky row of
+ * section chips above the long Setup scroll, with the expert cards folded under "Advanced". The
+ * dashboard and handlebar sections live on the Controls screen, so their chips open it. Only
+ * shows/hides and scrolls the existing cards, so every setting keeps its wiring in [SetupActivity].
  */
 object SetupNav {
-    private data class Section(val label: String, val card: View, val advanced: Boolean = false)
+    private class Section(val label: String, val cards: List<View>, val advanced: Boolean = false, val open: (() -> Unit)? = null) {
+        val anchor: View? get() = cards.firstOrNull()
+    }
 
     fun install(a: AppCompatActivity) {
+        if (a.intent.getStringExtra(SettingsSection.EXTRA) != null) return // one hub section: nothing to navigate
         val scroll = a.findViewById<ScrollView>(R.id.setup_root) ?: return
         val col = scroll.getChildAt(0) as? LinearLayout ?: return
-        val cards = (0 until col.childCount).map { col.getChildAt(it) }.filterIsInstance<MaterialCardView>()
-        if (cards.size != 11) return // layout changed — leave the page as it is
-        val firstIdx = col.indexOfChild(cards[0])
-        // XML order: start, screen, battery, profile, handlebar, bluetooth, startup, clock, extras, wifi, bikes
-        val start = cards[0]; val screen = cards[1]; val battery = cards[2]; val profile = cards[3]
-        val handlebar = cards[4]; val bt = cards[5]; val startup = cards[6]; val clock = cards[7]
-        val extras = cards[8]; val wifi = cards[9]; val bikes = cards[10]
-        val sections = listOf(
-            Section(a.getString(R.string.setupnav_start), start),
-            Section(a.getString(R.string.setupnav_screen), screen),
-            Section(a.getString(R.string.setupnav_riding), extras),
-            Section(a.getString(R.string.setupnav_buttons), handlebar),
-            Section(a.getString(R.string.setupnav_bluetooth), bt),
-            Section(a.getString(R.string.setupnav_startup), startup),
-            Section(a.getString(R.string.setupnav_battery), battery),
-            Section(a.getString(R.string.setupnav_bike), profile, advanced = true),
-            Section(a.getString(R.string.setupnav_clock), clock, advanced = true),
-            Section(a.getString(R.string.setupnav_logs), wifi, advanced = true),
-            Section(a.getString(R.string.setupnav_bikes), bikes, advanced = true),
+        fun cards(vararg ids: Int) = ids.toList().mapNotNull { a.findViewById<View>(it) }
+        fun controls(sec: SettingsSection) = {
+            a.startActivity(android.content.Intent(a, ControlsActivity::class.java).putExtra(SettingsSection.EXTRA, sec.key))
+        }
+        val adv = cards(
+            R.id.card_adv_profile, R.id.card_adv_layout, R.id.card_adv_res, R.id.card_adv_touch,
+            R.id.card_adv_transport, R.id.card_adv_recovery, R.id.card_adv_clocklab, R.id.card_adv_diag, R.id.card_adv_bikes,
         )
-        cards.forEach { col.removeView(it) }
+        if (adv.isEmpty()) return
+        val sections = listOf(
+            Section(a.getString(R.string.setupnav_start), cards(R.id.card_start, R.id.card_connection, R.id.card_resume)),
+            Section(a.getString(R.string.setupnav_screen), cards(R.id.card_display, R.id.card_theme, R.id.card_power)),
+            Section(a.getString(R.string.setupnav_riding), cards(R.id.card_route)),
+            Section(a.getString(R.string.settings_sec_dashboard), emptyList(), open = controls(SettingsSection.DASHBOARD)),
+            Section(a.getString(R.string.setupnav_buttons), emptyList(), open = controls(SettingsSection.HANDLEBAR)),
+            Section(a.getString(R.string.settings_sec_watch), cards(R.id.card_watch)),
+            Section(a.getString(R.string.settings_sec_privacy), cards(R.id.card_privacy)),
+            Section(a.getString(R.string.setupnav_advanced), adv, advanced = true),
+        )
         val dp = a.resources.displayMetrics.density
         val advToggle = advancedToggle(a, dp)
-        var at = firstIdx
-        sections.forEach { s ->
-            if (s.advanced && advToggle.parent == null) col.addView(advToggle, at++)
-            col.addView(s.card, at++)
-            if (s.advanced) s.card.visibility = View.GONE
-        }
+        col.addView(advToggle, col.indexOfChild(adv.first()))
         var advOpen = false
         fun setAdvanced(open: Boolean) {
             advOpen = open
-            sections.filter { it.advanced }.forEach { it.card.visibility = if (open) View.VISIBLE else View.GONE }
+            adv.forEach { it.visibility = if (open) View.VISIBLE else View.GONE }
+            a.findViewById<View>(R.id.adv_notice)?.visibility = if (open) View.VISIBLE else View.GONE
             advToggle.text = a.getString(if (open) R.string.setupnav_adv_hide else R.string.setupnav_adv_show)
         }
         advToggle.setOnClickListener { setAdvanced(!advOpen) }
@@ -81,13 +77,14 @@ object SetupNav {
             isHorizontalScrollBarEnabled = false
             addView(row)
         }
-        val chips = sections.filter { !it.advanced }.map { it to chip(a, it.label, dp) } +
-            listOf(Section(a.getString(R.string.setupnav_advanced), advToggle, advanced = true) to chip(a, a.getString(R.string.setupnav_advanced), dp))
+        val chips = sections.filter { it.open != null || it.anchor != null }.map { it to chip(a, it.label + if (it.open != null) " ›" else "", dp) }
         chips.forEach { (s, c) ->
             row.addView(c)
             c.setOnClickListener {
+                s.open?.let { go -> go(); return@setOnClickListener }
                 if (s.advanced && !advOpen) setAdvanced(true)
-                scroll.post { scroll.smoothScrollTo(0, (s.card.top - 8 * dp).toInt().coerceAtLeast(0)) }
+                val target = if (s.advanced) advToggle else s.anchor ?: return@setOnClickListener
+                scroll.post { scroll.smoothScrollTo(0, (target.top - 8 * dp).toInt().coerceAtLeast(0)) }
             }
         }
         wrapper.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -104,10 +101,13 @@ object SetupNav {
         ViewCompat.requestApplyInsets(wrapper)
 
         // Highlight the chip for the section in view.
+        val inPage = chips.filter { it.first.open == null }
         fun highlight() {
             val y = scroll.scrollY + (48 * dp).toInt()
-            val cur = chips.lastOrNull { (s, _) -> s.card.visibility == View.VISIBLE && s.card.top <= y }
-                ?: chips.first()
+            val cur = inPage.lastOrNull { (s, _) ->
+                val t = if (s.advanced) advToggle else s.anchor
+                t != null && t.visibility == View.VISIBLE && t.top <= y
+            } ?: inPage.first()
             chips.forEach { (s, c) -> style(a, c, s === cur.first) }
         }
         scroll.setOnScrollChangeListener { _, _, _, _, _ -> highlight() }

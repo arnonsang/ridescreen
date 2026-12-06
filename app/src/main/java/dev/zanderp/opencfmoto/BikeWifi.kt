@@ -68,9 +68,7 @@ object BikeWifi {
     // network the moment the bike's AP blips, and if we don't re-grab the bike AP fast the dash's
     // EasyConn times out ("device is not on the network") and needs a manual restart. Grabbing it back
     // immediately keeps us on the bike's network long enough for the dash to reconnect on its own.
-    private const val REJOIN_FAST_MS = 300L
-    private const val REJOIN_BASE_MS = 2500L
-    private const val REJOIN_MAX_MS = 15000L
+    // Pause values (300 ms / 2.5 s steps / 15 s cap, then ~63 s after 3 min down) live in RejoinSchedule.
     /** After a failed *first* join (picker canceled / timed out), wait before re-prompting. */
     private const val FIRST_JOIN_RETRY_MS = 4_000L
     /**
@@ -86,6 +84,11 @@ object BikeWifi {
     private const val FIRST_JOIN_TIMEOUT_MS = 90_000
     private const val REJOIN_TIMEOUT_MS = 12_000
 
+    /** True from [join] until [leave]: the rider still wants this link. */
+    val isActive: Boolean get() = active
+
+    @Volatile private var onFirstJoinFailedCb: (() -> Unit)? = null
+
     fun join(
         context: Context,
         ssid: String,
@@ -95,7 +98,15 @@ object BikeWifi {
         log: (String) -> Unit,
         /** Also probe for the SSID by name (Wi‑Fi Direct dashes whose network rarely shows in scans). */
         hidden: Boolean = false,
+        /** Exact access point to ask for (from the scan cache). Some phones never match a plain SSID request. */
+        bssid: String? = null,
+        /**
+         * Called instead of the retry loop when the FIRST join fails (picker declined, or the phone could
+         * not authenticate). The caller then tries another transport. Null = old behaviour (retry).
+         */
+        onFirstJoinFailed: (() -> Unit)? = null,
     ) {
+        this.onFirstJoinFailedCb = onFirstJoinFailed
         val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         // Tear down any previous session's callback first.
         handler.removeCallbacksAndMessages(null)
@@ -118,6 +129,9 @@ object BikeWifi {
                 // No password = an open network (a Wi‑Fi Direct dash's group seen open in the scan).
                 if (psk.isNotEmpty()) setWpa2Passphrase(psk)
                 if (hidden) setIsHiddenSsid(true)
+                if (!bssid.isNullOrBlank()) {
+                    try { setBssid(android.net.MacAddress.fromString(bssid)) } catch (_: Exception) {}
+                }
             }
             .build()
         request = NetworkRequest.Builder()
@@ -126,7 +140,7 @@ object BikeWifi {
             .setNetworkSpecifier(specifier)
             .build()
 
-        log("requesting Wi-Fi join: $ssid …${if (hidden) " (also probing for it by name)" else ""}")
+        log("requesting Wi-Fi join: $ssid …${if (hidden) " (also probing for it by name)" else ""}${if (!bssid.isNullOrBlank()) " (exact access point $bssid)" else ""}")
         // First join of a session: Android may show "<app> wants to connect to <bike>". Say so in
         // our own words first — the most common failure was riders not tapping Connect there.
         val app = context.applicationContext
@@ -152,6 +166,8 @@ object BikeWifi {
         onLost: () -> Unit,
         log: (String) -> Unit,
         hidden: Boolean = false,
+        bssid: String? = null,
+        onFirstJoinFailed: (() -> Unit)? = null,
     ) {
         val net = currentNetwork
         if (active && net != null && this.ssid.equals(ssid, ignoreCase = true)) {
@@ -162,7 +178,7 @@ object BikeWifi {
             onAvailable(net)
             return
         }
-        join(context, ssid, psk, onAvailable, onLost, log, hidden)
+        join(context, ssid, psk, onAvailable, onLost, log, hidden, bssid, onFirstJoinFailed)
     }
 
     private fun registerCallback() {
@@ -238,6 +254,16 @@ object BikeWifi {
                 // Join timed out with no live Network — make sure we aren't still pinned to a
                 // previous dead bike AP (resume / auto-connect path).
                 if (currentNetwork == null) unbindProcess()
+                // T350X (Inky, 22 Oct 2026): the picker showed the dash, Samsung answered "No se ha podido
+                // conectar", and every re-request after that failed instantly. Hand over to the caller's
+                // other transport (Wi‑Fi Direct) instead of looping on a request the phone already refused.
+                val fallback = onFirstJoinFailedCb
+                if (!firstDelivered && fallback != null) {
+                    onFirstJoinFailedCb = null
+                    logCb?.invoke("→ first Wi‑Fi join refused — handing over to the other transport")
+                    handler.post { fallback() }
+                    return
+                }
                 if (active) scheduleRejoin()
             }
         }
@@ -283,14 +309,14 @@ object BikeWifi {
         // Before the first successful join, never use the near-instant retry — that cancels the
         // system device picker mid-tap ("app canceled the request to choose a device").
         // After firstDelivered, first attempt is near-instant to beat home-Wi‑Fi / dash timeout.
-        val delay = when {
-            !firstDelivered -> FIRST_JOIN_RETRY_MS
-            rejoinAttempts <= 1 -> REJOIN_FAST_MS
-            else -> minOf(REJOIN_BASE_MS * (rejoinAttempts - 1), REJOIN_MAX_MS)
-        }
+        // After the first 3 min down, space the requests out (RejoinSchedule).
+        val sinceLossMs = if (down > 0L) android.os.SystemClock.elapsedRealtime() - down else 0L
+        val delay = if (!firstDelivered) FIRST_JOIN_RETRY_MS
+        else RejoinSchedule.pauseAfterAttempt(sinceLossMs, rejoinAttempts)
         handler.postDelayed({
             if (!active) return@postDelayed
-            logCb?.invoke("re-requesting bike Wi-Fi (attempt $rejoinAttempts) …")
+            val lostForS = if (down > 0L) (android.os.SystemClock.elapsedRealtime() - down) / 1000 else 0L
+            logCb?.invoke("re-requesting bike Wi-Fi (attempt $rejoinAttempts) … [down ${lostForS}s]")
             // Don't stomp the WAITING_FOR_BIKE state the service sets once AA is parked.
             if (ConnectionState.phase != Phase.WAITING_FOR_BIKE) {
                 ConnectionState.set(Phase.RECONNECTING, "waiting for bike Wi-Fi")
@@ -408,6 +434,20 @@ if (refresh) try { wm.startScan() } catch (_: Exception) {}
             cm.bindProcessToNetwork(null)
         } catch (_: Exception) {
         }
+    }
+
+    /**
+     * The bike [Network] to pin a socket to right now, given the one a caller captured earlier.
+     * Android hands a re-granted network back as a NEW object, and binding to a handle it has lost
+     * fails with EPERM every time (MOTO-HUB field notes; Voge 800 log 18 Nov: 3 min of EPERM on a
+     * lost network 444 while the bike Wi-Fi was gone). Rules:
+     *  - a live AP network exists → use it (the captured one may be stale);
+     *  - none (lost, waiting to re-join) → null, so callers don't pin to a dead handle;
+     *  - Wi-Fi Direct / phone-hotspot links never had a Network → the captured value (null) stands.
+     */
+    fun liveNetworkFor(captured: Network?): Network? {
+        if (captured == null) return null
+        return currentNetwork
     }
 
     /**

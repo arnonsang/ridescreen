@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Part of RideScreen AA (fork of OpenCfMoto). Free software under the GNU AGPL v3 or later.
+// Part of ZTDash (fork of OpenCfMoto). Free software under the GNU AGPL v3 or later.
 package dev.zanderp.opencfmoto
 
 import android.Manifest
@@ -43,9 +43,12 @@ object RideExtras {
             try { Maintenance.checkDue(app) } catch (_: Exception) {}
             // Keep the last spot until the next stop replaces it; only the old photo goes.
             Parking.deletePhoto(app)
+            BatteryAlertNotifier.onRideStart(app)
             if (rain(app)) RainCheck.runSoon(app)
+            try { DashCards.refreshWeather(app) } catch (_: Exception) {}
         } else if (parking(app)) {
             Parking.saveNow(app)
+            if (rain(app)) RainCheck.onParked(app)
         }
     }
 
@@ -95,30 +98,53 @@ object Parking {
     private const val FALLBACK_FIX_AGE_MS = 30 * 60_000L
     private const val FRESH_FIX_WAIT_MS = 25_000L
 
+    // The last position seen while the bike link was up (see [ParkSpot]).
+    @Volatile private var linkedFix: ParkSpot.Fix? = null
+    @Volatile private var linkedFixNotedAt = 0L
+
+    /** Called every few seconds while the link to the dash is up: remembers where the bike is. */
+    fun noteWhileLinked(ctx: Context) {
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        if (nowMs - linkedFixNotedAt < 2_000L) return
+        linkedFixNotedAt = nowMs
+        val loc = RideExtras.lastLocation(ctx, ParkSpot.MAX_NOTE_AGE_MS) ?: return
+        linkedFix = ParkSpot.Fix(loc.latitude, loc.longitude, if (loc.hasAccuracy()) loc.accuracy.toInt() else 0, loc.time)
+    }
+
+    private fun fix(l: Location) = ParkSpot.Fix(l.latitude, l.longitude, if (l.hasAccuracy()) l.accuracy.toInt() else 0, l.time)
+
     /**
-     * Saves where the bike is now. Uses a fix from the last 3 min when there is one; otherwise asks
-     * GPS for a fresh fix (up to 25 s) and, failing that, the newest fix from the last 30 min.
+     * Saves where the bike is now: the last fix with the bike link up, or a recent one. With
+     * neither, asks GPS for a fresh fix (up to 25 s) and, failing that, the newest from 30 min.
      */
     fun saveNow(ctx: Context) {
         val app = ctx.applicationContext
-        val recent = RideExtras.lastLocation(app, MAX_FIX_AGE_MS)
-        if (recent != null) { store(app, recent); return }
+        BatteryAlertNotifier.onParked(app)
+        val nowMs = System.currentTimeMillis()
+        val now = RideExtras.lastLocation(app, MAX_FIX_AGE_MS)?.let { fix(it) }
+        val linked = linkedFix
+        val spot = ParkSpot.pick(linked, now, nowMs)
+        if (spot != null) { store(app, spot, nowMs, spot === linked); return }
         LogBus.log("[PARK] no recent fix — asking GPS for a fresh one")
         requestFreshFix(app) { fresh ->
             val loc = fresh ?: RideExtras.lastLocation(app, FALLBACK_FIX_AGE_MS)
             if (loc == null) LogBus.log("[PARK] no GPS fix — parking spot not saved")
-            else store(app, loc)
+            else store(app, fix(loc), System.currentTimeMillis(), false)
         }
     }
 
-    private fun store(ctx: Context, loc: Location) {
+    private fun store(ctx: Context, spot: ParkSpot.Fix, nowMs: Long, fromLink: Boolean) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putLong("lat", java.lang.Double.doubleToRawLongBits(loc.latitude))
-            .putLong("lon", java.lang.Double.doubleToRawLongBits(loc.longitude))
-            .putInt("acc", if (loc.hasAccuracy()) loc.accuracy.toInt() else 0)
-            .putLong("t", System.currentTimeMillis())
+            .putLong("lat", java.lang.Double.doubleToRawLongBits(spot.lat))
+            .putLong("lon", java.lang.Double.doubleToRawLongBits(spot.lon))
+            .putInt("acc", spot.accuracyM)
+            .putLong("t", nowMs)
             .apply()
-        LogBus.log("[PARK] saved (±${if (loc.hasAccuracy()) loc.accuracy.toInt() else -1} m)")
+        linkedFix = null
+        LogBus.log(
+            "[PARK] saved (±${if (spot.accuracyM > 0) spot.accuracyM else -1} m)" +
+                if (fromLink) " at the last position with the bike link up (${(nowMs - spot.timeMs) / 1000} s before)" else "",
+        )
         changed(ctx)
     }
 
@@ -156,6 +182,7 @@ object Parking {
     }
 
     fun clear(ctx: Context) {
+        linkedFix = null
         val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         deletePhoto(ctx)
         if (!p.contains("lat")) return
@@ -246,6 +273,60 @@ object RainCheck {
                 lastRunAt = 0L
             }
         }
+    }
+
+    // ── v2.4: "will it rain where I parked?" — one request when the projection ends and the spot is saved.
+    private const val PARKED_NOTIF_ID = 4202
+    private const val PARKED_HOURS = 6
+
+    fun onParked(ctx: Context) {
+        io.execute {
+            try {
+                checkParked(ctx.applicationContext)
+            } catch (e: Exception) {
+                LogBus.log("[RAIN] parked check failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun checkParked(ctx: Context) {
+        val spot = Parking.get(ctx) ?: return
+        val lat = String.format(Locale.ROOT, "%.2f", spot.lat)
+        val lon = String.format(Locale.ROOT, "%.2f", spot.lon)
+        val body = AppHttp.getText(
+            "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
+                "&hourly=precipitation,precipitation_probability&forecast_hours=$PARKED_HOURS&timezone=auto",
+        )
+        val hourly = JSONObject(body).optJSONObject("hourly") ?: return
+        val mm = hourly.optJSONArray("precipitation")
+        val prob = hourly.optJSONArray("precipitation_probability")
+        var first = -1
+        for (h in 0 until PARKED_HOURS) {
+            if ((mm?.optDouble(h, 0.0) ?: 0.0) >= 0.3 || (prob?.optInt(h, 0) ?: 0) >= RAIN_PROBABILITY) { first = h; break }
+        }
+        LogBus.log("[RAIN] parked: next $PARKED_HOURS h first rain hour=$first")
+        if (first < 0) return
+        val text = if (first == 0) ctx.getString(R.string.rain_parked_soon) else ctx.getString(R.string.rain_parked_in_hours, first)
+        val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL, ctx.getString(R.string.rain_channel), NotificationManager.IMPORTANCE_HIGH),
+        )
+        val open = PendingIntent.getActivity(
+            ctx, 0,
+            Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val n = NotificationCompat.Builder(ctx, CHANNEL)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setContentTitle(ctx.getString(R.string.rain_parked_title))
+            .setContentText(text)
+            .setSubText(ctx.getString(R.string.rain_source))
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setAutoCancel(true)
+            .setTimeoutAfter(3 * 60 * 60_000L)
+            .setContentIntent(open)
+            .build()
+        try { nm.notify(PARKED_NOTIF_ID, n) } catch (_: SecurityException) {}
     }
 
     private fun check(ctx: Context) {

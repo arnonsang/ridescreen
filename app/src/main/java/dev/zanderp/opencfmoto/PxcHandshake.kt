@@ -48,6 +48,9 @@ class PxcHandshake(
     /** Asks the prober to drop every bike socket so its reconnect path re-probes (clock resync). */
     @Volatile var onResyncRequested: ((String) -> Unit)? = null
 
+    /** v2.5 · A handlebar button the dash sent over Wi‑Fi (0x10350 JSON body) — see [DashButtons]. */
+    @Volatile var onDashButton: ((String) -> Unit)? = null
+
     /**
      * Called when the bike selects a PXC channel on a :10922 socket (CAR_CTRL or CAR_DATA).
      * [EasyConnProber] starts a proactive 0x70000000 heartbeat on **each** of those sockets —
@@ -62,6 +65,7 @@ class PxcHandshake(
             PxcFrame.CMD_CHANNEL_CAR_CTRL -> {
                 log("[$tag] bike selected CAR_CTRL (0x10000) → ack 0x10001 ${sockId(socket)}")
                 carCtrlSocket = socket
+                DashNight.reset()   // a new connection: the dash tells day/night again right after CLIENT_INFO
                 checkSnThisSession = false
                 ctrlSelectedAt = System.currentTimeMillis()
                 PxcFrame(PxcFrame.CMD_CHANNEL_CAR_CTRL + 1, ByteArray(0)).write(out)
@@ -73,6 +77,7 @@ class PxcHandshake(
                 PxcFrame(PxcFrame.CMD_CHANNEL_CAR_DATA + 1, ByteArray(0)).write(out)
                 onPxcChannelSelected?.invoke(socket, "CAR_DATA")
                 startAppStatusLoop(socket)
+                startTouchFlagProbe(socket)
             }
             PxcFrame.CMD_CLIENT_INFO -> onClientInfo(tag, frame, out)
             PxcFrame.CMD_QUERY_SPEED -> {
@@ -104,6 +109,14 @@ class PxcHandshake(
             PxcFrame.CMD_HU_TIME_SYNC -> onHuTimeSync(tag, frame, out)
             PxcFrame.CMD_HU_QUERY_TIME -> onHuQueryTime(tag, frame, out)
             else -> {
+                if (frame.cmd == DashButtons.CMD_SEND_BTN_EVENT) {
+                    // Handled on the side; the reply stays the profile's usual cmd+1 ack below.
+                    onDashButton?.invoke(String(frame.payload, Charsets.UTF_8))
+                }
+                if (frame.cmd == PxcFrame.CMD_CARINFO_NIGHTMODE) {
+                    // Log only: the reply stays whatever the profile does for unknown frames (cmd+1 ack).
+                    DashNight.note(String(frame.payload, Charsets.UTF_8), System.currentTimeMillis(), log)
+                }
                 if (!profile.handleUnknownControl(tag, frame, out, log)) {
                     log("[$tag] cmd=0x${frame.cmd.toUInt().toString(16)} (${PxcFrame.nameOf(frame.cmd)}) " +
                         "len=${frame.payload.size} ${frame.payload.asText()}")
@@ -125,6 +138,54 @@ class PxcHandshake(
      * takes the phone's time on every connect, including cold starts. Gated to channel 21340 and
      * the Zontes 125M (see [clockFixDash]).
      */
+    /** Both sides agreed on touch in this session's CLIENT_INFO (dash declared it, we advertised it). */
+    @Volatile private var touchExpected = false
+
+    /**
+     * v2.5 touch experiment (GPX DZ2: "touch doesn't work"). The official Carbit app tells the dash, with
+     * ECP_P2C_APPSTATUS (0x20030) mode 1, that the mirror is live, and sets `enableAccessibility=true` when
+     * it can inject touches. MOTO-HUB found a CFMoto 1000 MT-X that painted their picture and never sent a
+     * touch until that flag was stated (ridedaemon-lib appstatus.go). We never send it outside the Zontes
+     * clock-fix channels.
+     *
+     * Only for a dash where touch should work and doesn't: both sides agreed on touch, it is not a Zontes
+     * clock-fix channel (those keep their own 0x20020 loop untouched), and 30 s of streaming brought no
+     * touch at all. Then one 0x20030 with mode 1 + enableAccessibility=true. Dashes whose touch already works
+     * never see it. The log says whether a touch followed.
+     */
+    private fun startTouchFlagProbe(socket: Socket) {
+        touchesThisSession = 0
+        touchFlagSentAt = 0L
+        Thread({
+            try {
+                var waited = 0
+                while (lastClientInfo == null && waited < 3000 && !socket.isClosed) { Thread.sleep(100); waited += 100 }
+                val channel = lastClientInfo?.optString("channel")?.trim().orEmpty()
+                // Only for a rider who is already troubleshooting touch (Setup ▸ force touch on): without this
+                // it would fire for anyone who simply doesn't tap the dash while riding.
+                if (!touchExpected || !BikeProfileHolder.forceTouch || clockFixDash(channel, ClockLab.phoneHotspotDash)) return@Thread
+                var elapsed = 0
+                while (elapsed < TOUCH_FLAG_WAIT_MS && !socket.isClosed) { Thread.sleep(500); elapsed += 500 }
+                if (socket.isClosed || touchesThisSession > 0) return@Thread
+                val dm = android.content.res.Resources.getSystem().displayMetrics
+                val payload = JSONObject().apply {
+                    put("mode", 1)
+                    put("displayRotation", 0)
+                    put("width", minOf(dm.widthPixels, dm.heightPixels))
+                    put("height", maxOf(dm.widthPixels, dm.heightPixels))
+                    put("enableAccessibility", true)
+                    put("enableAOAHid", true)
+                }.toString().toByteArray(Charsets.UTF_8)
+                PxcFrame(APPSTATUS_BACKGROUND, payload).write(socket.getOutputStream())
+                touchFlagSentAt = System.currentTimeMillis()
+                log("[TOUCH] no touch in ${TOUCH_FLAG_WAIT_MS / 1000} s on a touch dash (channel=${channel.ifEmpty { "-" }}) " +
+                    "→ 0x20030 mode 1 enableAccessibility=true ${String(payload, Charsets.UTF_8)}")
+            } catch (e: Exception) {
+                log("[TOUCH] accessibility flag probe ended: ${e.javaClass.simpleName}: ${e.message}")
+            }
+        }, "pxc-touchflag").apply { isDaemon = true }.start()
+    }
+
     private fun startAppStatusLoop(socket: Socket) {
         if (!APPSTATUS_ENABLED) return
         Thread({
@@ -136,7 +197,7 @@ class PxcHandshake(
                 }
                 val channel = lastClientInfo?.optString("channel")?.trim().orEmpty()
                 if (!clockFixDash(channel, ClockLab.phoneHotspotDash)) {
-                    log("[APPSTATUS] not sending (channel=${channel.ifEmpty { "-" }}, only Zontes $ZONTES_CHANNEL, the 368, the T350X and the 125M)")
+                    log("[APPSTATUS] not sending (channel=${channel.ifEmpty { "-" }}, only Zontes $ZONTES_CHANNEL, the 368, the 350D/350E, the T350X and the 125M)")
                     return@Thread
                 }
                 // The official app reports the phone's real portrait screen size here.
@@ -152,14 +213,15 @@ class PxcHandshake(
                 Thread.sleep(130)
                 val out = socket.getOutputStream()
                 var n = 0
-                var lastLogAt = 0L
+                val dedupe = LogStoreLogic.AppStatusDedupe()
                 while (!socket.isClosed) {
                     PxcFrame(APPSTATUS_FOREGROUND, payload).write(out)
                     n++
                     val now = System.currentTimeMillis()
-                    if (n <= 3 || now - lastLogAt >= 30_000L) {
-                        lastLogAt = now
-                        log("[APPSTATUS] → 0x20020 FOREGROUND #$n ${String(payload, Charsets.UTF_8)}")
+                    // Logged when the payload changes (counter ignored) or as a 10-min heartbeat.
+                    val shown = String(payload, Charsets.UTF_8)
+                    if (dedupe.shouldLog(shown, now)) {
+                        log("[APPSTATUS] → 0x20020 FOREGROUND #$n $shown")
                     }
                     Thread.sleep(1000)
                 }
@@ -206,6 +268,7 @@ class PxcHandshake(
         if (autoZontes) log("[CLOCK-LAB] channel $channel${if (channel == ZONTES_125M_CHANNEL) " (125M, phone hotspot)" else ""}: default empty 0x10451 → OEM Zontes JSON")
         val reply = when (mode) {
             ClockQueryMode.EMPTY -> "empty"
+            ClockQueryMode.STANDARD -> "json"
             ClockQueryMode.CARBIT, ClockQueryMode.ZONTES -> "json"
             ClockQueryMode.NO_ACK -> "no-ack"
         }
@@ -216,6 +279,16 @@ class PxcHandshake(
                 PxcFrame(PxcFrame.CMD_HU_QUERY_TIME_ACK, ByteArray(0)).write(out)
                 log("[$tag] HU_QUERY_TIME (0x10450) len=${frame.payload.size} " +
                     "channel=${channel.ifEmpty { "-" }} → 0x10451 empty")
+            }
+            ClockQueryMode.STANDARD -> {
+                // v2.5 opt-in (Clock lab). MOTO-HUB's Voge log: a dash that asks once and gets an empty
+                // answer never learns the time. dateTime only when the dash itself advertises it.
+                val wantsDate = lastClientInfo?.optBoolean("supportSyncCorrectTime", false) == true
+                val ack = HuQueryTime.standard(channel, wantsDate)
+                PxcFrame(PxcFrame.CMD_HU_QUERY_TIME_ACK, ack.payload).write(out)
+                log("[$tag] HU_QUERY_TIME (0x10450) len=${frame.payload.size} channel=${channel.ifEmpty { "-" }} " +
+                    "→ 0x10451 standard currentTime=${ack.currentTime} zone=${ack.timeZone}" +
+                    if (wantsDate) " dateTime=${ack.dateTime}" else " (no dateTime: dash didn't ask for it)")
             }
             ClockQueryMode.CARBIT -> {
                 val ack = HuQueryTime.carbit()
@@ -252,7 +325,24 @@ class PxcHandshake(
         ClockLab.resyncGaveUp = false
         ConnectionState.refresh()
         val askedAfterMs = if (ctrlSelectedAt > 0) System.currentTimeMillis() - ctrlSelectedAt else -1L
-        val slow = askedAfterMs >= SLOW_QUERY_TIME_MS
+        val threshold = ClockLab.smartThresholdMs
+        val slow = askedAfterMs >= threshold
+        ClockLab.lastQueryTimeAfterMs = askedAfterMs
+        // v2.5 · Was this connection rebuilt by a resync (automatic or the rider's)? Then a late ask
+        // means that resync didn't help; two in a row and the dash looks stuck for this boot.
+        val afterResync = reconnectFromResync
+        reconnectFromResync = false
+        if (!slow) {
+            slowAfterResync = 0
+            ClockLab.resyncStuck = false
+        } else if (afterResync) {
+            slowAfterResync++
+        }
+        val upNow = if (dashInfoAtEpochMs > 0L) {
+            DashBoot.fmtSeconds(DashBoot.uptimeNowMs(dashUptimeAtInfoMs, dashInfoAtEpochMs, System.currentTimeMillis()))
+        } else null
+        log("[CLOCK] QUERY_TIME after ${askedAfterMs} ms from CAR_CTRL · dash up ${if (upNow != null) "~$upNow" else "?"} · " +
+            "connection $connsThisBoot of this boot · resyncs this boot $resyncsThisBoot/$MAX_RESYNCS_PER_BOOT")
         val reason: String = when (mode) {
             ClockResyncMode.ONCE -> {
                 if (!checkSnThisSession) {
@@ -264,33 +354,87 @@ class PxcHandshake(
             }
             else -> {
                 if (!slow) {
-                    log("[RESYNC] smart: QUERY_TIME after ${askedAfterMs}ms (< ${SLOW_QUERY_TIME_MS}ms) — " +
+                    log("[RESYNC] smart: QUERY_TIME after ${askedAfterMs}ms (< ${threshold}ms) — " +
                         "looks good, no resync")
                     return
                 }
+                if (ClockLab.dashLooksStuck(slowAfterResync)) {
+                    log("[RESYNC] smart: QUERY_TIME after ${askedAfterMs}ms (≥ ${threshold}ms) — still late after " +
+                        "$slowAfterResync resync(s) in a row this dash boot; the dash looks stuck, not dropping the link " +
+                        "again. Rider: with the bike stopped, lock + unlock (or key off/on) to reboot the dash")
+                    ClockLab.resyncStuck = true
+                    ClockLab.resyncGaveUp = true
+                    ConnectionState.refresh()
+                    return
+                }
                 if (resyncsThisBoot >= MAX_RESYNCS_PER_BOOT) {
-                    log("[RESYNC] smart: QUERY_TIME after ${askedAfterMs}ms but already resynced " +
+                    log("[RESYNC] smart: QUERY_TIME after ${askedAfterMs}ms (≥ ${threshold}ms) but already resynced " +
                         "$resyncsThisBoot× this dash boot — giving up (the rider can tap the dash clock to retry)")
                     ClockLab.resyncGaveUp = true
                     ConnectionState.refresh()
                     return
                 }
-                "smart: QUERY_TIME after ${askedAfterMs}ms (≥ ${SLOW_QUERY_TIME_MS}ms) — " +
+                "smart: QUERY_TIME after ${askedAfterMs}ms (≥ ${threshold}ms) — " +
                     "resync ${resyncsThisBoot + 1}/$MAX_RESYNCS_PER_BOOT"
             }
         }
         if (mode == ClockResyncMode.ONCE && resyncsThisBoot >= 1) return
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        val delayMs = ClockLab.resyncDelayMs(
+            resyncsThisBoot,
+            if (lastResyncAtElapsed > 0L) nowElapsed - lastResyncAtElapsed else null,
+            RESYNC_DELAY_MS,
+        )
         resyncsThisBoot++
-        // Show "adjusting dash clock…" (phone + watch) until the reconnect answers QUERY_TIME again,
-        // so the rider doesn't Stop/Connect by hand while it happens.
-        ClockLab.resyncBusyUntil = android.os.SystemClock.elapsedRealtime() + RESYNC_DELAY_MS + RESYNC_BUSY_GRACE_MS
-        ConnectionState.refresh()
-        log("[RESYNC] $reason — dropping the link in ${RESYNC_DELAY_MS / 1000}s")
-        Thread({
-            try { Thread.sleep(RESYNC_DELAY_MS) } catch (_: InterruptedException) { return@Thread }
+        ClockLab.resyncsThisBoot = resyncsThisBoot
+        // This connection; if another one has started by the time the delay ends, the drop is stale.
+        val generation = resyncGen
+        log("[RESYNC] $reason — dropping the link in ${delayMs / 1000}s")
+        val dropNow = {
+            // Show "adjusting dash clock…" (phone + watch) until the reconnect answers QUERY_TIME again,
+            // so the rider doesn't Stop/Connect by hand while it happens.
+            lastResyncAtElapsed = android.os.SystemClock.elapsedRealtime()
+            reconnectFromResync = true
+            ClockLab.resyncBusyUntil = lastResyncAtElapsed + RESYNC_BUSY_GRACE_MS
+            ConnectionState.refresh()
             val cb = onResyncRequested
             if (cb == null) log("[RESYNC] no prober hook — skipped") else cb("clock resync")
+        }
+        if (delayMs <= RESYNC_DELAY_MS) {
+            ClockLab.resyncBusyUntil = nowElapsed + delayMs + RESYNC_BUSY_GRACE_MS
+            ConnectionState.refresh()
+        }
+        Thread({
+            try { Thread.sleep(delayMs) } catch (_: InterruptedException) { return@Thread }
+            if (resyncGen != generation) {
+                // Not refunded on purpose: a refund here could race the new connection's own count.
+                log("[RESYNC] skipped: the link was rebuilt meanwhile (that connection gets its own check)")
+                ClockLab.resyncBusyUntil = 0L
+                ConnectionState.refresh()
+                return@Thread
+            }
+            dropNow()
         }, "pxc-resync").apply { isDaemon = true }.start()
+    }
+
+    /** Log-only: place this connection on the dash's own boot timeline (`currentHUTime` = ms since dash boot). */
+    private fun recordDashUptime(json: JSONObject) {
+        val up = json.opt("currentHUTime") as? Number ?: return
+        val uptimeMs = up.toLong()
+        val now = System.currentTimeMillis()
+        val bootMs = DashBoot.bootEpochMs(now, uptimeMs)
+        val newBoot = DashBoot.isNewBoot(if (lastBootEpochMs > 0L) lastBootEpochMs else null, bootMs)
+        lastBootEpochMs = bootMs
+        dashUptimeAtInfoMs = uptimeMs
+        dashInfoAtEpochMs = now
+        connsThisBoot = if (newBoot) 1 else connsThisBoot + 1
+        connsThisProcess++
+        resyncGen++
+        ClockLab.lastDashBootEpochMs = bootMs
+        ClockLab.connsThisBoot = connsThisBoot
+        log("[CLOCK] dash up ${DashBoot.fmtSeconds(uptimeMs)} at CLIENT_INFO · connection $connsThisBoot of this dash boot " +
+            "($connsThisProcess since the app started)")
+        if (newBoot) log("[CLOCK] new dash boot")
     }
 
     private fun onClientInfo(tag: String, frame: PxcFrame, out: java.io.OutputStream) {
@@ -300,8 +444,12 @@ class PxcHandshake(
             log("[$tag] CLIENT_INFO parse failed: $e"); return
         }
         lastClientInfo = json
+        recordDashUptime(json)
         carHuid = json.optString("HUID").ifEmpty { json.optString("huid") }.ifEmpty { null }
         log("[$tag] carHuid=$carHuid HUName=${json.optString("HUName")} channel=${json.optString("channel")}")
+        // TEST (368G DVR): EasyConn ECP_SUPPORT_FUNCTION_WEB_CAR_DVR = bit 262144 of supportFunction.
+        val sf = json.optInt("supportFunction", 0)
+        log("[$tag] [DVR] supportFunction=$sf webCarDvr=${(sf and 262144) != 0}")
         logClockLabBanner()
 
         profile = BikeProfiles.select(json, log)
@@ -336,6 +484,12 @@ class PxcHandshake(
         log("[$tag] *** BikeProfile selected: ${profile.name} ***")
 
         val reply = profile.buildClientInfoReply(json, carHuid, phoneUuid)
+        touchExpected = json.optBoolean("supportScreenTouch", false) && reply.optBoolean("supportScreenTouch", false)
+        // 14 Nov (GPX DZ2: "touch doesn't work"): one line says what the dash declared and what we told it, so a log
+        // alone tells "no touch panel / not enabled" from "we never asked for touch". Touch frames log as [..] TOUCH DOWN/UP.
+        log("[TOUCH] dash declares supportScreenTouch=${json.optBoolean("supportScreenTouch", false)} " +
+            "supportHID=${json.optBoolean("supportHID", false)} · phone replies supportScreenTouch=${reply.optBoolean("supportScreenTouch", false)} " +
+            "(force touch ${if (BikeProfileHolder.forceTouch) "on" else "off"}, no-touch ${if (BikeProfileHolder.forceNonTouch) "on" else "off"})")
         log("[$tag] → CLIENT_INFO reply ${reply.toString().take(180)}…")
         PxcFrame(PxcFrame.CMD_CLIENT_INFO_RLY, reply.toString().toByteArray(Charsets.UTF_8)).write(out)
     }
@@ -358,6 +512,21 @@ class PxcHandshake(
         const val ZONTES_368_CHANNEL = "21334"
 
         /**
+         * Zontes 350D and 350E (channel 21313, QR modelId 21313, Wi‑Fi Direct): Zontes Smart dashes with
+         * the same session messages as the 368 (APPSTATUS, CHECK_SN_RESULT on CAR_DATA) and the time
+         * answer. Confirmed on a 350D (build 434) and a 350E (build 408), 4 Nov 2026. No automatic clock
+         * resync on it. The name keeps "350E" for history; it covers both models.
+         */
+        const val ZONTES_350E_CHANNEL = "21313"
+
+        /**
+         * Zontes 350E with a JCDZ21 dash (channel/QR modelId 21321, Wi‑Fi Direct QR action=8, 1024×464;
+         * Salvador, 8 Nov 2026): link and video worked but the dash kept its QR — no APPSTATUS and an empty
+         * HU_QUERY_TIME, the same cause as 21313 before build 390. Gets the same session messages.
+         */
+        const val ZONTES_350E_JCDZ21_CHANNEL = "21321"
+
+        /**
          * Zontes T350X (2023 dash, HUName ZHKJ08, sdk 0.9.19.1, 20 Oct 2026): links CAR_CTRL and
          * CAR_DATA, then only polls 0x10430 / 0x10630 every 2 s and never opens the media ports —
          * like the 368 that kept its QR on screen. Give it the official app's session messages.
@@ -372,13 +541,27 @@ class PxcHandshake(
          */
         fun clockFixDash(channel: String?, phoneHotspotDash: Boolean): Boolean {
             val ch = channel?.trim().orEmpty()
-            return ch == ZONTES_CHANNEL || ch == ZONTES_368_CHANNEL || ch == ZONTES_T350X_CHANNEL ||
+            return ch == ZONTES_CHANNEL || ch == ZONTES_368_CHANNEL || ch == ZONTES_350E_CHANNEL || ch == ZONTES_350E_JCDZ21_CHANNEL ||
+                ch == ZONTES_T350X_CHANNEL ||
                 (ch == ZONTES_125M_CHANNEL && phoneHotspotDash)
         }
         /** Master switch for the Zontes APPSTATUS loop. */
         const val APPSTATUS_ENABLED = true
         const val APPSTATUS_FOREGROUND = 0x20020      // ECP_P2C_APPSTATUS_FOREGROUND
         const val APPSTATUS_BACKGROUND = 0x20030      // ECP_P2C_APPSTATUS_BACKGROUND
+        private const val TOUCH_FLAG_WAIT_MS = 30_000
+
+        /** Touches received this session; the touch-flag probe only acts on a dash that sent none. */
+        @Volatile var touchesThisSession = 0
+        @Volatile var touchFlagSentAt = 0L
+
+        /** Called for every touch frame from the dash. */
+        fun noteTouch(log: (String) -> Unit) {
+            touchesThisSession++
+            if (touchesThisSession == 1 && touchFlagSentAt > 0L) {
+                log("[TOUCH] first touch arrived ${(System.currentTimeMillis() - touchFlagSentAt) / 1000} s after the accessibility flag")
+            }
+        }
         const val APPSTATUS_SCREEN_LOCKED = 0x20040   // ECP_P2C_APPSTATUS_SCREEN_LOCKED
         const val APPSTATUS_SCREEN_UNLOCKED = 0x20050 // ECP_P2C_APPSTATUS_SCREEN_UNLOCKED
         /**
@@ -393,8 +576,8 @@ class PxcHandshake(
         const val RESYNC_DELAY_MS = 3_000L
         /** How long after the drop the "adjusting clock" hint may stay up waiting for the reconnect. */
         const val RESYNC_BUSY_GRACE_MS = 12_000L
-        /** SMART resync: a QUERY_TIME this long after CAR_CTRL marks a session likely to have failed. */
-        const val SLOW_QUERY_TIME_MS = 1_950L
+        /** 2.3's SMART threshold; the live value is [ClockLab.smartThresholdMs] (v2.4 test). */
+        const val SLOW_QUERY_TIME_MS = 2_000L
         const val MAX_RESYNCS_PER_BOOT = 3
 
         /**
@@ -403,10 +586,43 @@ class PxcHandshake(
          * no resync at all and could stay at 00:00 — field log 8 Oct 2026).
          */
         @Volatile private var resyncsThisBoot = 0
+        /** elapsedRealtime of the last automatic resync drop of this boot (0 = none). */
+        @Volatile private var lastResyncAtElapsed = 0L
+        /** Bumped on every new dash connection and on a manual Connect: a deferred resync drop checks it. */
+        @Volatile private var resyncGen = 0
+
+        // Log-only dash boot tracking (CLIENT_INFO currentHUTime = ms since the dash booted).
+        @Volatile private var dashUptimeAtInfoMs = 0L
+        @Volatile private var dashInfoAtEpochMs = 0L
+        @Volatile private var lastBootEpochMs = 0L
+        @Volatile private var connsThisBoot = 0
+        @Volatile private var connsThisProcess = 0
+
+        /** Late QUERY_TIMEs in a row on connections a resync rebuilt (this dash boot). */
+        @Volatile private var slowAfterResync = 0
+        /** The next connection comes from a resync drop (automatic or the rider's button). */
+        @Volatile private var reconnectFromResync = false
 
         /** The rider pressed Connect: give the clock fix its full budget again. */
         fun resetResyncBudget() {
             resyncsThisBoot = 0
+            lastResyncAtElapsed = 0L
+            resyncGen++
+            slowAfterResync = 0
+            reconnectFromResync = false
+            ClockLab.resyncsThisBoot = 0
+            ClockLab.resyncStuck = false
+        }
+
+        /**
+         * v2.5 · The rider tapped the dash clock: cancel any automatic resync still waiting (17 Nov 2026,
+         * 125X: a pending automatic drop fired 1.5 s after the rider's, right as the link came back) and
+         * mark the next connection as a resync one so a late ask still counts towards "stuck".
+         */
+        fun onManualResync() {
+            resyncGen++
+            reconnectFromResync = true
+            ClockLab.resyncStuck = false
         }
     }
 
@@ -423,6 +639,11 @@ class PxcHandshake(
         val out = socket.getOutputStream()
         checkSnThisSession = true
         resyncsThisBoot = 0
+        lastResyncAtElapsed = 0L
+        slowAfterResync = 0
+        reconnectFromResync = false
+        ClockLab.resyncsThisBoot = 0
+        ClockLab.resyncStuck = false
         val text = frame.payload.asText()
         log("[$tag] CHECK_SN from bike on ${chanOf(socket)} ${sockId(socket)}: $text")
         val sn = try { JSONObject(text).optString("sn") } catch (e: Exception) { "" }

@@ -47,7 +47,7 @@ class AboutActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btn_about_discord).setOnClickListener {
             openUrl(URL_ISSUES)
         }
-        // RideScreen AA donations (Ko-fi on GitHub builds, Google Play Billing on the Play build).
+        // ZTDash donations (Ko-fi on GitHub builds, Google Play Billing on the Play build).
         findViewById<MaterialButton>(R.id.btn_about_kofi).setOnClickListener { Support.open(this) }
         findViewById<MaterialButton>(R.id.btn_about_license).setOnClickListener {
             openUrl(URL_NOTICE)
@@ -65,7 +65,7 @@ class AboutActivity : AppCompatActivity() {
 
     companion object {
         private const val URL_WEBSITE = "https://alexandru.rocks"
-        // RideScreen AA (this fork) and the original OpenCfMoto it's based on.
+        // ZTDash (this fork) and the original OpenCfMoto it's based on.
         private const val URL_GITHUB = "https://github.com/mgb1982/ridescreen-aa"
         private const val URL_ISSUES = "https://github.com/mgb1982/ridescreen-aa/issues"
         private const val URL_UPSTREAM = "https://github.com/zanderp/open-cfmoto"

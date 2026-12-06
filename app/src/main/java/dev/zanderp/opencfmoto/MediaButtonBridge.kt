@@ -10,6 +10,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.database.ContentObserver
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -17,6 +18,7 @@ import android.media.AudioTrack
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -67,6 +69,8 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
     private var volumeObserver: ContentObserver? = null
     /** Volume we hold the stream at while capturing, so there's always headroom up AND down. */
     private var pinnedVolume = -1
+    /** B2 · the rocker came back from ABSENT once this session (see [ButtonVolumeLogic.shouldRepinAfterAbsent]). */
+    private var repinAfterAbsentDone = false
     /** True while STREAM_MUSIC is pinned for handlebar nav ([SpeedVolume] stands aside). */
     val isVolumePinned: Boolean get() = pinnedVolume >= 0
     /** One-shot guard: the dash only needs re-reading once per session. See [reassert]. */
@@ -79,6 +83,8 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
      */
     @Volatile private var ignoreVolumeChanges = false
     private var focusRequest: AudioFocusRequest? = null
+    /** Last STREAM_MUSIC level the observer saw (to log real changes only). */
+    private var lastSeenVolume = -1
     private var silence: AudioTrack? = null
     /** True while a reclaim is queued after another app stole audio/media-button focus. */
     private var reclaimPending = false
@@ -126,8 +132,9 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
                 if (on) maybePinVolume("start")
                 startVolumeObserver()
                 startAbsentVolumeProbe()
-                log("[BTN] bridge ready — mode=${if (on) "control dash (media focus + volume hijacked)" else "control media"} " +
-                    "presence=${ButtonPresencePrefs.summarize(context)}")
+                val vol = ButtonMode.isVolumeToAa(context)
+                log("[BTN] bridge ready — mode=${if (on) "control dash (media focus${if (vol) " + volume hijacked" else ", ▲/▼ left to phone volume"})" else "control media"} " +
+                    "presence=${ButtonPresencePrefs.summarize(context)} · ${mediaOutputs()}")
                 scheduleReassertWhenBikeUp()
             } catch (e: Exception) {
                 log("[BTN] media session failed: $e")
@@ -203,9 +210,7 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
                     cancelReclaim()
                     cancelAbsentVolumeProbe()
                     unpinVolume()
-                    heldSelect.reset()
-                    heldBack.reset()
-                    heldFwd.reset()
+                    for (h in listOf(heldSelect, heldBack, heldFwd)) { disarmNoRelease(h); h.reset() }
                     cancelPendingTaps()
                 }
                 log("[BTN] capture ${if (on) "ON — bars → AA UI (music can play; control it in the AA UI)" else "OFF — bars control media/volume"}")
@@ -367,7 +372,7 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
                 MediaMetadata.Builder()
                     .putString(MediaMetadata.METADATA_KEY_TITLE, "Android Auto control")
                     .putString(MediaMetadata.METADATA_KEY_ARTIST, "◀ ▶ knob · ×2 ←→ · ★ OK · ★★ Back · ★hold Home")
-                    .putString(MediaMetadata.METADATA_KEY_ALBUM, "OpenCfMoto")
+                    .putString(MediaMetadata.METADATA_KEY_ALBUM, "ZTDash")
                     .putLong(MediaMetadata.METADATA_KEY_DURATION, TRACK_MS)
                     .build()
             )
@@ -450,6 +455,7 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
     fun stop() {
         if (instance === this) instance = null
         cancelPendingTaps()
+        for (h in listOf(heldSelect, heldBack, heldFwd)) { disarmNoRelease(h); h.reset() }
         stopKeepAlive()
         cancelReclaim()
         cancelAbsentVolumeProbe()
@@ -468,6 +474,11 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
      * never sends ▲/▼ must not hold STREAM_MUSIC hostage.
      */
     private fun maybePinVolume(reason: String) {
+        if (!ButtonMode.isVolumeToAa(context)) {
+            if (pinnedVolume >= 0) unpinVolume()
+            log("[BTN] skip pin ($reason) — ▲/▼ left to the phone volume (Controls setting)")
+            return
+        }
         if (!ButtonPresencePrefs.shouldPinVolume(context)) {
             if (pinnedVolume >= 0) {
                 log("[BTN] skip pin ($reason) — volume rocker ABSENT; unpinning")
@@ -514,7 +525,7 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
 
     private fun startAbsentVolumeProbe() {
         cancelAbsentVolumeProbe()
-        if (!ButtonMode.isControlAa(context)) return
+        if (!ButtonMode.isControlAa(context) || !ButtonMode.isVolumeToAa(context)) return
         if (ButtonPresencePrefs.volumeRocker(context) != ButtonPresence.UNKNOWN) return
         val r = object : Runnable {
             override fun run() {
@@ -537,6 +548,50 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
     private fun cancelAbsentVolumeProbe() {
         absentVolumeProbe?.let { handler.removeCallbacks(it) }
         absentVolumeProbe = null
+    }
+
+    /** Live toggle for [ButtonMode.isVolumeToAa]: pin (▲/▼ drive AA) or give the volume back. */
+    fun setVolumeCaptureActive(on: Boolean) {
+        handler.post {
+            if (on && ButtonMode.isControlAa(context)) {
+                maybePinVolume("volume-setting")
+                startAbsentVolumeProbe()
+            } else {
+                cancelAbsentVolumeProbe()
+                unpinVolume()
+            }
+            log("[BTN] ▲/▼ ${if (on) "drive Android Auto" else "control the phone volume"} · ${mediaOutputs()}")
+        }
+    }
+
+    /**
+     * Where media audio is going right now, for the log: the active route on Android 13+, otherwise
+     * the connected Bluetooth/USB outputs. Names only, never addresses.
+     */
+    private fun mediaOutputs(): String = try {
+        fun label(d: AudioDeviceInfo): String {
+            val type = when (d.type) {
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "a2dp"
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "sco"
+                AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER -> "le-audio"
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired"
+                AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE -> "usb"
+                else -> "type${d.type}"
+            }
+            val name = d.productName?.toString()?.takeIf { it.isNotBlank() && it != Build.MODEL }
+            return if (name != null) "$type \"$name\"" else type
+        }
+        val connected = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .filter { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+            .map(::label).distinct()
+        val active = if (Build.VERSION.SDK_INT >= 33) {
+            audio.getAudioDevicesForAttributes(mediaAttrs).joinToString(", ") { label(it) }.ifEmpty { "?" }
+        } else "? (Android <13)"
+        "media→$active · bt=[${connected.joinToString(", ")}]"
+    } catch (e: Exception) {
+        "outputs unknown ($e)"
     }
 
     /** Re-arm the absent probe after Teach resets presence to UNKNOWN, or capture toggles on. */
@@ -609,8 +664,40 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
             override fun onChange(selfChange: Boolean) {
                 if (ignoreVolumeChanges) return
                 val now = try { audio.getStreamVolume(AudioManager.STREAM_MUSIC) } catch (e: Exception) { return }
-                if (!ButtonMode.isControlAa(context) || pinnedVolume < 0) return
-                if (now == pinnedVolume) return   // our own re-pin, or nothing to do
+                val previous = lastSeenVolume
+                lastSeenVolume = now
+                if (!ButtonMode.isControlAa(context)) return
+                if (pinnedVolume < 0) {
+                    // Not hijacking: just record who changed the volume (bike ▲/▼ or intercom).
+                    if (previous >= 0 && now != previous) log("[BTN] volume $previous→$now (phone volume, not AA) · ${mediaOutputs()}")
+                    // B2 · the rocker was marked ABSENT but a volume change we did not cause arrives: it may exist after all.
+                    if (ButtonVolumeLogic.shouldRepinAfterAbsent(
+                            ButtonPresencePrefs.volumeRocker(context), ButtonMode.isVolumeToAa(context),
+                            BikeLink.prober?.isStreaming == true, previous, now, repinAfterAbsentDone,
+                        )
+                    ) {
+                        repinAfterAbsentDone = true
+                        log("[BTN] volume press seen after ABSENT; re-pinning")
+                        ButtonPresencePrefs.setVolumeRocker(context, ButtonPresence.UNKNOWN)
+                        maybePinVolume("press-after-absent")
+                        startAbsentVolumeProbe()
+                    }
+                    return
+                }
+                val change = ButtonVolumeLogic.classify(pinnedVolume, now)
+                if (change == ButtonVolumeLogic.Change.NONE) return   // our own re-pin, or nothing to do
+                if (change == ButtonVolumeLogic.Change.MUTED) {
+                    // B1 · a jump to 0 is the dash muting the phone, not a press: put the volume back, fire nothing.
+                    log("[BTN] volume muted by dash (pin $pinnedVolume→0); restored")
+                    ignoreVolumeChanges = true
+                    try {
+                        audio.setStreamVolume(AudioManager.STREAM_MUSIC, pinnedVolume, 0)
+                    } catch (_: Exception) {
+                    } finally {
+                        handler.postDelayed({ ignoreVolumeChanges = false }, 150)
+                    }
+                    return
+                }
 
                 val jump = now - pinnedVolume            // signed, in Android volume steps
                 val up = jump > 0
@@ -635,7 +722,7 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
                 // the 800MT's ◀/▶ track keys, so both layouts drive the same gestures.
                 val single = if (up) ButtonGesture.NAV_BACK else ButtonGesture.NAV_FWD
                 val double = if (up) ButtonGesture.NAV_BACK_DOUBLE else ButtonGesture.NAV_FWD_DOUBLE
-                log("[BTN] volume $dir ($pinnedVolume→$now, jump=$jump)${if (forceDouble) " ×2" else ""}")
+                log("[BTN] volume $dir ($pinnedVolume→$now, jump=$jump)${if (forceDouble) " ×2" else ""} · ${mediaOutputs()}")
                 detectDoubleTap(single, double, forceDouble)
             }
         }
@@ -793,6 +880,8 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
     ) {
         var downAt = 0L
         var longFromRepeat = false
+        /** B3 · resolves the press if the key is never released (see [armNoRelease]). */
+        var noRelease: Runnable? = null
         fun reset() { downAt = 0L; longFromRepeat = false }
     }
 
@@ -810,6 +899,31 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
         override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
             @Suppress("DEPRECATION")
             val ke = mediaButtonIntent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT) ?: return true
+            val devName = MediaKeyRouting.deviceName(ke)
+            if (ke.action == KeyEvent.ACTION_DOWN && ke.repeatCount == 0) {
+                log("[BTN] media key ${KeyEvent.keyCodeToString(ke.keyCode)} from ${MediaKeyRouting.describe(ke)} · ${mediaOutputs()}")
+            }
+            // Teach mode (Controls ▸ Customise buttons ▸ Assign a remote button…): capture this key.
+            mediaTeachListener?.let { l ->
+                if (ke.action == KeyEvent.ACTION_DOWN && ke.repeatCount == 0) {
+                    try { if (l(ke, devName)) return true } catch (_: Exception) {}
+                } else if (ke.action == KeyEvent.ACTION_UP) return true
+            }
+            // A device taught as "music only" (the intercom): hand its keys back to the music app.
+            if (MediaKeyRouting.isMusicDevice(context, devName)) {
+                passThroughToMusic(ke)
+                return true
+            }
+            // A key taught for this device → a handlebar gesture (no hold timing; short press only).
+            val taught = MediaKeyRouting.gestureFor(context, devName, ke.keyCode)
+            if (taught != null) {
+                if (ke.action == KeyEvent.ACTION_DOWN && ke.repeatCount == 0) {
+                    log("[BTN] taught key ${KeyEvent.keyCodeToString(ke.keyCode)} (\"$devName\") → ${taught.label}")
+                    lastKeyAt = SystemClock.elapsedRealtime()
+                    run(taught)
+                }
+                return true
+            }
             when (ke.action) {
                 KeyEvent.ACTION_DOWN -> {
                     val repeat = if (ke.repeatCount > 0) " repeat=${ke.repeatCount}" else ""
@@ -828,6 +942,35 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
         override fun onPause() = detectDoubleTap(
             ButtonGesture.SELECT_PRESS, ButtonGesture.SELECT_DOUBLE, forceDouble = false,
         )
+    }
+
+    /**
+     * Give a media key back to whatever music app was playing before us: park our session for a moment, let the
+     * system route the key to the previous player, then take the session back. Best effort; the intercom's
+     * keys only need to reach the music app, not us.
+     */
+    private fun passThroughToMusic(ke: KeyEvent) {
+        try {
+            val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (ke.action == KeyEvent.ACTION_DOWN && ke.repeatCount == 0) {
+                handler.removeCallbacks(reactivateSession)
+                session?.isActive = false
+                log("[BTN] music-only device \"${MediaKeyRouting.deviceName(ke)}\" → ${KeyEvent.keyCodeToString(ke.keyCode)} passed to the music app")
+                handler.postDelayed(reactivateSession, PASS_THROUGH_MAX_MS)
+            }
+            audio.dispatchMediaKeyEvent(KeyEvent(ke))
+            if (ke.action == KeyEvent.ACTION_UP) {
+                handler.removeCallbacks(reactivateSession)
+                handler.postDelayed(reactivateSession, PASS_THROUGH_SETTLE_MS)
+            }
+        } catch (e: Exception) {
+            log("[BTN] pass-through failed: $e")
+            handler.post(reactivateSession)
+        }
+    }
+
+    private val reactivateSession = Runnable {
+        try { session?.isActive = ButtonMode.isControlAa(context) } catch (_: Exception) {}
     }
 
     private fun isSelectKey(keyCode: Int) = when (keyCode) {
@@ -863,20 +1006,54 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
                 log("[BTN] ${held.name} key-repeat → long press")
                 held.longFromRepeat = true
                 held.downAt = 0L
+                disarmNoRelease(held)
                 taps[held.single]?.pending?.let(handler::removeCallbacks)
                 taps[held.single]?.pending = null
                 run(held.longG)
             }
+            armNoRelease(held)   // a repeat shows the key is alive: its release is still to come
             return
         }
         // Second DOWN while still holding — ignore so we don't invent a long press from key spam.
         if (held.downAt != 0L) return
         held.downAt = SystemClock.elapsedRealtime()
+        armNoRelease(held)
+    }
+
+    /** B3 · some dashes never send the key release: without this the button would stay dead. */
+    private fun armNoRelease(held: HeldButton) {
+        disarmNoRelease(held)
+        val r = Runnable { resolveUnreleased(held) }
+        held.noRelease = r
+        handler.postDelayed(r, ButtonVolumeLogic.NO_RELEASE_MS)
+    }
+
+    private fun disarmNoRelease(held: HeldButton) {
+        held.noRelease?.let(handler::removeCallbacks)
+        held.noRelease = null
+    }
+
+    private fun resolveUnreleased(held: HeldButton) {
+        held.noRelease = null
+        val downAt = held.downAt
+        if (downAt == 0L || held.longFromRepeat) return
+        held.downAt = 0L
+        val heldMs = SystemClock.elapsedRealtime() - downAt
+        val long = ButtonVolumeLogic.isLongPress(heldMs, ButtonTimingPrefs.holdsEnabled(context), ButtonTimingPrefs.longPressMs(context))
+        log("[BTN] ${held.name} without release after ${ButtonVolumeLogic.NO_RELEASE_MS / 1000}s; resolved as ${if (long) "long press" else "tap"}")
+        if (long) {
+            taps[held.single]?.pending?.let(handler::removeCallbacks)
+            taps[held.single]?.pending = null
+            run(held.longG)
+        } else {
+            detectDoubleTap(held.single, held.double, forceDouble = false)
+        }
     }
 
     private fun onKeyUp(keyCode: Int) {
         val held = heldFor(keyCode) ?: return
         lastKeyAt = SystemClock.elapsedRealtime()
+        disarmNoRelease(held)
         if (held.longFromRepeat) {
             held.reset()
             return
@@ -886,7 +1063,7 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
         if (downAt == 0L) return // UP without a matching DOWN we own
         val heldMs = SystemClock.elapsedRealtime() - downAt
         val holdsOn = ButtonTimingPrefs.holdsEnabled(context)
-        val long = holdsOn && heldMs >= ButtonTimingPrefs.longPressMs(context)
+        val long = ButtonVolumeLogic.isLongPress(heldMs, holdsOn, ButtonTimingPrefs.longPressMs(context))
         log(
             "[BTN] ${held.name} held ${heldMs}ms → " +
                 when {
@@ -933,6 +1110,13 @@ class MediaButtonBridge(private val context: Context, private val log: (String) 
         private const val ABSENT_VOLUME_PROBE_MS = 90_000L
         private const val MEDIA_CHANNEL = "opencfmoto_media"
         private const val MEDIA_NOTIF_ID = 3   // must not collide with AndroidAutoService's NOTIF_ID (2)
+
+        /** How long our session stays parked after a music-only key, and the longest we ever wait for its release. */
+        private const val PASS_THROUGH_SETTLE_MS = 450L
+        private const val PASS_THROUGH_MAX_MS = 1_800L
+
+        /** Set by the teach dialog: receives the next media key (and the name of the device that sent it). */
+        @Volatile var mediaTeachListener: ((KeyEvent, String) -> Boolean)? = null
 
         /** The live bridge (when Android Auto is running), so the settings toggle can reach it. */
         @Volatile var instance: MediaButtonBridge? = null

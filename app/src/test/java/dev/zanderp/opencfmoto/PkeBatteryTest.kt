@@ -36,7 +36,8 @@ class PkeBatteryTest {
 
     @Test fun matchesBoxByCodeOrName() {
         val pke = "123456789012345"
-        val adv = ("prefix" + pke + "tail").toByteArray()
+        // The box advertises the code as hex digits inside its scan record (PkeBattery.matches compares hex).
+        val adv = hexBytes("aa" + pke + "0")
         assertTrue(PkeBattery.matches(adv, null, pke))
         assertTrue(PkeBattery.matches(null, "PKE-2345", pke))
         assertFalse(PkeBattery.matches(null, "SomeEarbuds", pke))
@@ -50,4 +51,7 @@ class PkeBatteryTest {
         assertTrue(m.contains("2345"))
         assertTrue(m.contains("129"))
     }
+
+    private fun hexBytes(hex: String): ByteArray =
+        ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
 }

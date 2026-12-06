@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Part of RideScreen AA (fork of OpenCfMoto). Free software under the GNU AGPL v3 or later.
+// Part of ZTDash (fork of OpenCfMoto). Free software under the GNU AGPL v3 or later.
 package dev.zanderp.opencfmoto
 
 import android.app.NotificationChannel
@@ -22,13 +22,13 @@ object RideStop {
         BikeWifi.onGiveUp = { ctx -> stopAll(ctx) }
     }
 
-    /**
-     * [reason] set = an auto-disconnect seconds after the bike went away: same teardown, but no
-     * "stopped waiting" notification (that text is about the 20-minute give-up).
-     */
-    fun stopAll(ctx: Context, reason: String? = null) {
+    fun stopAll(
+        ctx: Context,
+        reason: String = "bike not seen for ${BikeWifi.GIVE_UP_AFTER_MS / 60_000} min",
+        notify: Boolean = true,
+    ) {
         val app = ctx.applicationContext
-        LogBus.log("→ stopping everything (${reason ?: "bike not seen for ${BikeWifi.GIVE_UP_AFTER_MS / 60_000} min"})")
+        LogBus.log("→ stopping everything ($reason)")
         // v2.2: keep waiting for the bike's Wi-Fi in low-power mode (started before the AA service
         // stops, while we're still allowed to start a foreground service).
         val watching = AppSettings.waitForBike(app) && BikeWatchService.start(app, BikeWatchService.Mode.LONG)
@@ -42,7 +42,7 @@ object RideStop {
         try { DashClockBle.stop() } catch (_: Exception) {}
         try { BikeWifi.leave(app, LogBus::log) } catch (_: Exception) {}
         ConnectionState.set(Phase.STOPPED, "")
-        if (!watching && reason == null) notifyStopped(app)
+        if (!watching && notify) notifyStopped(app)
     }
 
     private fun notifyStopped(ctx: Context) {

@@ -4,10 +4,16 @@
 package dev.zanderp.opencfmoto
 
 import android.app.Application
+import android.content.Context
 import org.maplibre.android.MapLibre
 
 /** Process entry — installs crash capture before any Activity runs. */
 class OpenCfMotoApp : Application() {
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(base)
+        try { EarlyCrash.install(base) } catch (_: Throwable) {}
+    }
+
     override fun onCreate() {
         super.onCreate()
         try {
@@ -16,10 +22,14 @@ class OpenCfMotoApp : Application() {
         }
         CrashGuard.install(this)
         SearchKeyGuard.install(this)
+        AppVisibility.init(this)
         CrashGuard.hydrateLogBus(this)
+        TriggerTrace.init(this)
+        DiskLog.init(this)
         try {
             AppSettings.applyToHolder(this)
             TurnHaptics.load(this)
+            NavFeed.load(this)
             RideStop.install()
             // Watch: make sure it has the current bike photo (no-op if already sent).
             WearBikePhoto.push(this)
@@ -27,12 +37,15 @@ class OpenCfMotoApp : Application() {
         }
         // After hydrate so Share Logs still show prior crash, then stamp this process build.
         LogBus.logSessionBanner()
+        LogBus.log(LogStoreLogic.startupLine(DiskLog.entries()))
+        TriggerTrace.replay(this)
         try { LastExit.check(this) } catch (_: Exception) {}
         try { TripRecorder.recoverAtStart(this) } catch (_: Exception) {}
         AppHttp.init(this)
         try { WeeklySummary.ensureScheduled(this) } catch (_: Exception) {}
         ConnectSound.init(this)
         ConnectWidget.init(this)
+        ControlWidget.init(this)
         try {
             AnonymousTelemetry.onAppStart(this)
         } catch (_: Exception) {

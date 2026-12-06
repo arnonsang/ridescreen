@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Part of RideScreen AA (fork of OpenCfMoto). Free software under the GNU AGPL v3 or later.
+// Part of ZTDash (fork of OpenCfMoto). Free software under the GNU AGPL v3 or later.
 package dev.zanderp.opencfmoto
 
 import android.Manifest
@@ -57,6 +57,9 @@ class TripVideoActivity : AppCompatActivity() {
     private var mapKind = VideoMap.LINE
     /** v2.3: where the rider dragged the map, speed, title… (per style). */
     private var layout = OverlayLayout()
+    /** Data shown in the picture, saved per style; default everything. */
+    private var fields: Set<VideoField> = VideoFields.ALL
+    private val dataFlags by lazy { VideoDataFlags.of(trip) }
     private var previewLook: TripLook? = null
     private var previewBase: android.graphics.Bitmap? = null
     private val previewPlaced = LinkedHashMap<OverlayPart, android.graphics.RectF>()
@@ -73,7 +76,7 @@ class TripVideoActivity : AppCompatActivity() {
     private lateinit var preview: android.widget.ImageView
     private lateinit var styleRow: LinearLayout
     private lateinit var mapRow: LinearLayout
-    private var previewJob = 0
+    @Volatile private var previewJob = 0
     private var saved: Uri? = null
     private lateinit var bestBtn: MaterialButton
     private lateinit var cancelBtn: MaterialButton
@@ -150,10 +153,12 @@ class TripVideoActivity : AppCompatActivity() {
         styleRow = chipRow(VideoStyle.values().map { getString(it.labelRes) }) { i ->
             val before = nightStyle(style); style = VideoStyle.values()[i]
             if (nightStyle(style) != before) streets = null
-            loadLayout()
+            loadLayout(); loadFields()
             saveLook(); markLook(); refreshPreview()
         }
         root.addView(scrollRow(styleRow))
+        root.addView(button(getString(R.string.tv_fields)) { pickFields() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) })
         root.addView(body(getString(R.string.tv_map)))
         mapRow = chipRow(VideoMap.values().map { getString(it.labelRes) }) { i -> mapKind = VideoMap.values()[i]; saveLook(); markLook(); refreshPreview() }
         root.addView(scrollRow(mapRow))
@@ -447,7 +452,7 @@ class TripVideoActivity : AppCompatActivity() {
     private fun onSelectionChanged() {
         val sel = clips
         val total = sel.sumOf { it.durationMs } / 1000
-        status.text = if (sel.isEmpty()) getString(R.string.tv_clips_none) else getString(R.string.tv_found, sel.size, total / 60, total % 60)
+        status.text = if (sel.isEmpty()) getString(R.string.tv_clips_none) else resources.getQuantityString(R.plurals.tv_found, sel.size, sel.size, total / 60, total % 60)
         val overlap = sel.zipWithNext().any { (a, b) -> b.startMs < a.startMs + a.durationMs - 1000 }
         list.text = if (overlap) getString(R.string.tv_clips_overlap) else ""
         renderJob()
@@ -499,7 +504,7 @@ class TripVideoActivity : AppCompatActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-        val req = TripVideoJob.Request(trip.id, clips, speed, offsetS * 1000L, TripVideo.Look(style, mapKind, cards, watermark, layout),
+        val req = TripVideoJob.Request(trip.id, clips, speed, offsetS * 1000L, TripVideo.Look(style, mapKind, cards, watermark, layout, fields),
             music, duck, highlights)
         resultRow.visibility = View.GONE
         if (!TripVideoJob.start(this, req)) {
@@ -539,8 +544,9 @@ class TripVideoActivity : AppCompatActivity() {
             contentResolver.persistedUriPermissions.any { it.uri == u && it.isReadPermission }
         }
         duck = p.getBoolean("duck", true)
-        loadLayout()
+        loadLayout(); loadFields()
     }
+    private fun loadFields() { fields = VideoFields.load(prefs(), style) }
     private fun loadLayout() { layout = OverlayLayout.decode(prefs().getString("layout_" + style.name, null)) }
     private fun saveLayout() = prefs().edit().putString("layout_" + style.name, layout.encode()).apply()
     private fun saveLook() = prefs().edit().putString("style", style.name).putString("map", mapKind.name)
@@ -551,28 +557,94 @@ class TripVideoActivity : AppCompatActivity() {
     private fun refreshPreview() {
         val clip = clips.firstOrNull() ?: return
         val job = ++previewJob
-        val wantStreets = mapKind == VideoMap.STREETS && streets == null
+        val selectedStyle = style
+        val selectedMap = mapKind
+        val selectedLayout = layout
+        val selectedFields = fields
+        val wantStreets = selectedMap == VideoMap.STREETS && streets == null
+        val previewTimestamp = previewTime(clip)
         if (wantStreets) status.setText(R.string.tv_map_loading)
         io.execute {
             if (job != previewJob) return@execute
-            if (wantStreets) streets = StreetTiles.prepare(this, trip, nightStyle(style)) { _, _ -> }
+            val selectedStreets = if (wantStreets) StreetTiles.prepare(
+                this, trip.copy(points = listOf(trip.points[indexAt(previewTimestamp)])), nightStyle(selectedStyle),
+                cancelled = { job != previewJob || isFinishing || isDestroyed },
+                progress = { _, _ -> },
+            ) else streets
+            if (job != previewJob || isFinishing || isDestroyed) return@execute
+            if (wantStreets) streets = selectedStreets
             val base = still ?: TripVideo.stillOf(this, clip).also { still = it } ?: return@execute
             val out = base.copy(android.graphics.Bitmap.Config.ARGB_8888, true)
-            val look = TripLook(this, trip, TripNames.title(this, trip), style, mapKind, streets, layout)
-            look.drawFrame(android.graphics.Canvas(out), out.width, out.height, previewTime(clip))
+            val look = TripLook(this, trip, TripNames.title(this, trip), selectedStyle, selectedMap, selectedStreets, selectedLayout, selectedFields)
+            look.drawFrame(android.graphics.Canvas(out), out.width, out.height, previewTimestamp)
             val placed = look.placed.mapValues { android.graphics.RectF(it.value) }
             runOnUiThread {
                 if (job != previewJob || isFinishing || isDestroyed) return@runOnUiThread
                 previewLook = look; previewBase = base
                 previewPlaced.clear(); previewPlaced.putAll(placed)
                 preview.setImageBitmap(out); preview.visibility = View.VISIBLE
-                if (wantStreets) status.text = if (streets == null) getString(R.string.tv_map_failed)
-                    else getString(R.string.tv_found, clips.size, clips.sumOf { it.durationMs } / 60000, clips.sumOf { it.durationMs } / 1000 % 60)
+                if (wantStreets) status.text = if (selectedStreets == null) getString(R.string.tv_map_failed)
+                    else resources.getQuantityString(R.plurals.tv_found, clips.size, clips.size, clips.sumOf { it.durationMs } / 60000, clips.sumOf { it.durationMs } / 1000 % 60)
+                else if (selectedMap != VideoMap.STREETS) status.text = resources.getQuantityString(
+                    R.plurals.tv_found, clips.size, clips.size, clips.sumOf { it.durationMs } / 60000, clips.sumOf { it.durationMs } / 1000 % 60)
             }
         }
     }
 
+    /** "Data in the video": multi-choice list of what this look draws; fields the trip has no data for are greyed out. */
+    private fun pickFields() {
+        val st = style
+        val list = VideoFields.relevant(st)
+        val avail = VideoFields.available(st, dataFlags)
+        val checked = BooleanArray(list.size) { list[it] in VideoFields.checked(fields, st, dataFlags) }
+        val labels = list.map { f -> fieldLabel(f) + if (f in avail) "" else "  (" + getString(R.string.tv_fields_none) + ")" }.toTypedArray()
+        val dlg = com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.tv_fields)
+            .setMultiChoiceItems(labels, checked) { _, i, on -> checked[i] = on }
+            .setNeutralButton(R.string.tv_fields_short, null)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                val picked = list.filterIndexed { i, _ -> checked[i] }.toSet()
+                fields = VideoFields.merge(fields, picked, st, dataFlags)
+                VideoFields.save(prefs(), st, fields)
+                refreshPreview()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+        dlg.setOnShowListener {
+            val lv = dlg.listView
+            list.forEachIndexed { i, f -> if (f !in avail) { checked[i] = false; lv.setItemChecked(i, false) } }
+            // Disabled rows: ignore taps by undoing them.
+            lv.setOnItemClickListener { _, _, i, _ ->
+                if (list[i] !in avail) { checked[i] = false; lv.setItemChecked(i, false) } else checked[i] = lv.isItemChecked(i)
+            }
+            // Preset: check only what it names, without closing the dialog.
+            dlg.getButton(android.app.AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                val preset = VideoFields.shortPreset(st, dataFlags)
+                list.forEachIndexed { i, f -> checked[i] = f in preset; lv.setItemChecked(i, f in preset) }
+            }
+        }
+        dlg.show()
+    }
+
+    private fun fieldLabel(f: VideoField) = getString(when (f) {
+        VideoField.SPEED -> R.string.tv_field_speed
+        VideoField.RPM -> R.string.tv_field_rpm
+        VideoField.COOLANT -> R.string.tv_field_coolant
+        VideoField.THROTTLE_LOAD -> R.string.tv_field_throttle
+        VideoField.VOLTAGE -> R.string.tv_field_voltage
+        VideoField.LEAN -> R.string.tv_field_lean
+        VideoField.G_FORCE -> R.string.tv_field_g
+        VideoField.HEART_RATE -> R.string.tv_field_heart
+        VideoField.MINIMAP -> R.string.tv_field_map
+        VideoField.PEAK_BANNERS -> R.string.tv_field_peaks
+    })
+
     private fun previewTime(clip: TripVideo.Clip) = clip.startMs + offsetS * 1000L + clip.durationMs / 2
+
+    private fun indexAt(timeMs: Long): Int {
+        val i = trip.points.binarySearchBy(timeMs) { it.time }
+        return if (i >= 0) i else (-i - 1).coerceIn(0, trip.points.lastIndex)
+    }
 
     // ── v2.3: drag the map, speed, title… on the preview; the export draws them where they were left.
 
@@ -691,3 +763,4 @@ class TripVideoActivity : AppCompatActivity() {
         fun start(ctx: Context, id: String) = ctx.startActivity(intent(ctx, id))
     }
 }
+

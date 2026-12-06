@@ -10,6 +10,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import dev.zanderp.opencfmoto.AaVideoBridge
 import dev.zanderp.opencfmoto.BikeWifi
+import dev.zanderp.opencfmoto.DashNight
 import dev.zanderp.opencfmoto.NightPrefs
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -61,6 +62,9 @@ class AaReceiver(
     @Volatile private var steadyVideoFired = false
     /** Consecutive seconds with real (≥10 fps) but slow video: slow phones never reach 25 fps. */
     @Volatile private var slowVideoSeconds = 0
+    // A7 · "[AA] decode fps" was a third of every log (one line a second). Only on a change > 3 fps or every 30 s.
+    private var lastFpsLogged = -100
+    private var lastFpsLogAt = 0L
 
     /**
      * Fired when an AA session ends. [userExit] is true when the rider tapped Exit in Android Auto
@@ -72,13 +76,20 @@ class AaReceiver(
         fallbackWidth = ServiceDiscoveryResponse.AA_WIDTH
         fallbackHeight = ServiceDiscoveryResponse.AA_HEIGHT
         onFpsChanged = { fps ->
-            log("[AA] decode fps=$fps")
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (fps > 0) dev.zanderp.opencfmoto.AaVideoBridge.lastAaFrameAtMs = now
+            if (FpsLog.shouldLog(lastFpsLogged, fps, now - lastFpsLogAt)) {
+                log("[AA] decode fps=$fps")
+                lastFpsLogged = fps; lastFpsLogAt = now
+            }
             AaVideoBridge.aaDecoding = true
             slowVideoSeconds = if (fps >= 10) slowVideoSeconds + 1 else 0
             if (!steadyVideoFired && (fps >= 25 || slowVideoSeconds >= 2)) {
                 steadyVideoFired = true
                 log("[AA] steady video reached (fps=$fps) — signalling ready for bike hand-off")
                 try { AaVideoBridge.onSteadyVideo?.invoke() } catch (_: Exception) {}
+                AaVideoBridge.aaSteady = true
+                try { dev.zanderp.opencfmoto.DashboardMode.onAaSteadyVideo() } catch (_: Exception) {}
             }
         }
     }
@@ -162,6 +173,7 @@ class AaReceiver(
         AaVideoBridge.nightSink = null
         // Say goodbye (ByeBye, USER_SELECTION) instead of just closing the socket: a head unit that
         // vanishes without it looks like a dropped link, and Android Auto keeps trying to reconnect.
+        DashNight.onChange = null
         try { transport?.stop() } catch (_: Exception) {}
         transport = null
         try { connection?.disconnect() } catch (_: Exception) {}
@@ -205,11 +217,14 @@ class AaReceiver(
             log("[AA] transport quit (clean=$clean, userExit=$userExit)")
             AaVideoBridge.aaSessionLive = false
             AaVideoBridge.aaDecoding = false
+            AaVideoBridge.aaSteady = false
+            dev.zanderp.opencfmoto.DashboardMode.onAaSessionReset("Android Auto session ended")
             AaVideoBridge.touchSink = null
             AaVideoBridge.keySink = null
             AaVideoBridge.scrollSink = null
             AaVideoBridge.previewTouchSink = null
             AaVideoBridge.nightSink = null
+            DashNight.onChange = null
             try { t.microphone?.stop("transport quit") } catch (_: Exception) {}
             transport = null
             releaseSession()
@@ -222,9 +237,15 @@ class AaReceiver(
             if (running) try { onSessionEnded?.invoke(userExit) } catch (_: Exception) {}
         }
         transport = t
+        dev.zanderp.opencfmoto.AaVideoBridge.sendVideoFocus = { gain ->
+            if (transport === t) t.send(VideoFocusEvent(gain = gain, unsolicited = true))
+        }
+        dev.zanderp.opencfmoto.AaVideoBridge.requestAaKeyframe = { if (transport === t) t.requestKeyframe() }
         AaVideoBridge.aaSessionLive = true
         AaSelfMode.reachedUs = true
         AaVideoBridge.aaSessionSeen = true
+        AaVideoBridge.aaSteady = false
+        dev.zanderp.opencfmoto.DashboardMode.onAaSessionReset("new Android Auto session")
         AaVideoBridge.aaDecoding = false
         steadyVideoFired = false; slowVideoSeconds = 0
 
@@ -257,6 +278,14 @@ class AaReceiver(
         // a timer so the dash follows nightfall mid-ride without any interaction.
         t.nightMode = NightPrefs.isNightNow(context)
         AaVideoBridge.nightSink = { on -> t.sendNightMode(on) }
+        // The dash (its own light sensor) can tell day/night after we started: follow it now, not at the next minute tick.
+        DashNight.onChange = {
+            val want = NightPrefs.isNightNow(context)
+            if (want != t.nightMode) {
+                log("[AA] map theme → ${if (want) "night" else "day"} (the dash's light sensor)")
+                t.sendNightMode(want)
+            }
+        }
         startNightAutoLoop(t)
 
         // Microphone: AA requests it (MICROPHONE_REQUEST) when the Assistant starts; AaMicrophone then
@@ -296,13 +325,27 @@ class AaReceiver(
     private fun releaseSession() = synchronized(sessionLock) { sessionStarting = false }
 
     /**
+     * Re-arm the AA 17.4 `:5277` dial after a session drop. Android 16 blocks the self-mode Activity
+     * trigger ("Permission Denial" — see [AaSelfMode]), so the head-unit-server dial is the recovery
+     * that still works once the rider has started it in Android Auto's developer settings.
+     */
+    fun redialHeadUnitServer() {
+        if (!running || transport != null || sessionStarting) return
+        if (dialThread?.isAlive == true) return   // a dial loop is already running
+        log("[AA] re-arming head unit server dial after drop")
+        dialThread = thread(name = "aa-dial-hu", isDaemon = true) {
+            try { dialHeadunitServerLoop(reportMiss = false) } catch (_: InterruptedException) {}
+        }
+    }
+
+    /**
      * AA 17.4+ fallback: connect OUT to Android Auto's head unit server instead of waiting for
      * gearhead to connect IN. The AAP roles do not change — we are still the head unit, exactly
      * as on an inbound :5288 socket — only the TCP direction flips, so [handleConnection] runs
      * unmodified. Needs the rider to have started the server from Android Auto's developer settings
      * (tap Version 10x, then the overflow menu).
      */
-    private fun dialHeadunitServerLoop() {
+    private fun dialHeadunitServerLoop(reportMiss: Boolean = true) {
         Thread.sleep(FIRST_DIAL_DELAY_MS)
         var attempt = 0
         while (running && attempt < DIAL_ATTEMPTS) {
@@ -331,8 +374,10 @@ class AaReceiver(
             }
             Thread.sleep(DIAL_INTERVAL_MS)
         }
+        // A re-dial after a drop (reportMiss = false) must not claim "the server is not running": Android Auto
+        // may simply be closed because the rider left, and that would show a false "start the server" hint.
         if (running && transport == null) {
-            dev.zanderp.opencfmoto.HeadUnitServer.report(false)
+            if (reportMiss) dev.zanderp.opencfmoto.HeadUnitServer.report(false)
             log(
                 "[AA] head unit server never answered on :$HEADUNIT_SERVER_PORT — in Android Auto " +
                     "tap Version 10x, then overflow menu → Start head unit server",
@@ -383,4 +428,12 @@ class AaReceiver(
         try { registrationListener?.let { nsdManager?.unregisterService(it) } } catch (_: Exception) {}
         registrationListener = null
     }
+}
+
+/** A7 · pure rule (unit tested) for the decode-fps log line. */
+internal object FpsLog {
+    const val MIN_CHANGE = 3
+    const val EVERY_MS = 30_000L
+    fun shouldLog(lastLogged: Int, fps: Int, msSinceLast: Long): Boolean =
+        kotlin.math.abs(fps - lastLogged) > MIN_CHANGE || msSinceLast >= EVERY_MS
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Part of RideScreen AA (fork of OpenCfMoto). Free software under the GNU AGPL v3 or later.
+// Part of ZTDash (fork of OpenCfMoto). Free software under the GNU AGPL v3 or later.
 package dev.zanderp.opencfmoto
 
 import android.app.Activity
@@ -15,9 +15,18 @@ object BikePicker {
     enum class Model(val label: String, val dashKey: String?) {
         Z125X("Zontes 125X", "125x"),
         Z125V("Zontes 125V", "125x"),
+        // 125D / 125E: same Carbit dash family (QR modelId 21322) and the same screen setup as the 125X, which a 125D rider used.
+        Z125D("Zontes 125D", "125x"),
+        Z125E("Zontes 125E", "125x"),
+        // Thailand sells the 125X / 125V as 150 cc: same dash and software, so the same known screen setup.
+        Z150X("Zontes 150X", "125x"),
+        Z150V("Zontes 150V", "125x"),
         Z368G("Zontes 368G", "368"),
         Z368K("Zontes 368K", "368"),
         Z368E("Zontes 368E", "368"),
+        // 703F: shares the 368's channel 21334 and 1024×425 panel (tester log, 23 Oct 2026).
+        // The 703R/RR is not here on purpose: we have no log of it yet (status unconfirmed).
+        Z703F("Zontes 703F", "368"),
         OTHER("", null),
     }
 

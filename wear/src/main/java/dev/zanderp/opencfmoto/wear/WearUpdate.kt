@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Part of RideScreen AA (fork of OpenCfMoto). Free software under the GNU AGPL v3 or later.
+// Part of ZTDash (fork of OpenCfMoto). Free software under the GNU AGPL v3 or later.
 package dev.zanderp.opencfmoto.wear
 
 import android.app.Activity
@@ -164,7 +164,7 @@ class InstallResultReceiver : BroadcastReceiver() {
     }
 }
 
-/** "Update RideScreen AA on the watch": installed vs new version and a single Install button. */
+/** "Update ZTDash on the watch": installed vs new version and a single Install button. */
 class WearUpdateActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var button: Button

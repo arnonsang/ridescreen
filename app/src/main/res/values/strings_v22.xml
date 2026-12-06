@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="help_heart_rate">❤️ Heart rate (watch)</string>
+    <string name="heart_rate_live">Live reading from your watch</string>
+    <string name="heart_rate_waiting">Waiting for a reading… Open RideScreen on your watch and allow Body Sensors.</string>
     <string name="crash_entry">🆘 Crash detection</string>
     <string name="crash_channel">Crash alarm</string>
     <string name="crash_alert_title">Did you crash?</string>
@@ -7,11 +10,9 @@
     <string name="crash_alert_text">Your contacts will be alerted in %1$d s unless you tap I\'m OK</string>
     <string name="crash_im_ok">I\'M OK</string>
     <string name="crash_send_now">Send the alert now</string>
-    <string name="crash_alert_info">If you don\'t answer, an SMS with your location goes to %1$d contact(s).</string>
     <string name="crash_sent_title">Crash alert sent</string>
     <string name="crash_sent_none">No SMS could be sent (no contacts or no permission). Call for help if you need it.</string>
     <string name="crash_sent_to">SMS sent to: %1$s</string>
-    <string name="crash_sim_done">Simulation: this would have gone to %1$d contact(s). Nothing was sent.</string>
     <string name="crash_close">Close</string>
     <string name="crash_sms_someone">The rider</string>
     <string name="crash_sms_no_location">location unknown</string>
@@ -72,7 +73,6 @@
     <string name="tv_searching">Looking for clips filmed during the trip…</string>
     <string name="tv_none">No clips found from this trip\'s time. Import them to the gallery first (Meta AI app → your media → save/import) and come back.</string>
     <string name="tv_no_permission">Allow access to your videos so the app can find the clips.</string>
-    <string name="tv_found">%1$d clip(s) · %2$d min %3$d s</string>
     <string name="tv_speed_normal">Normal speed</string>
     <string name="tv_speed_fast">Fast ×4 (no sound)</string>
     <string name="tv_make">Make the video</string>
@@ -91,7 +91,6 @@
     <string name="crash_restricted_title">Android blocks SMS for apps installed from an APK</string>
     <string name="crash_restricted_steps">It\'s an Android protection (\"restricted settings\") for apps that don\'t come from a store. It\'s unlocked once:\n\n1. Tap \"Open app settings\".\n2. Tap ⋮ (top right) → \"Allow restricted settings\" and confirm.\n3. Go to Permissions → SMS → Allow.\n4. Come back here.\n\nIf you don\'t see \"Allow restricted settings\", first try to turn on SMS in Permissions once, then the option appears.</string>
     <string name="crash_restricted_open">Open app settings</string>
-    <string name="tv_button_clips">🎬 Video · %1$d clip(s)</string>
     <string name="park_cam_hint">Take a photo of where you leave the bike (floor, bay number…)</string>
     <string name="park_photo_failed">Couldn\'t take the photo. Try again.</string>
     <string name="tv_sync">Shift: %1$s s</string>
@@ -129,7 +128,7 @@
     <string name="bt_trigger_wifi_off_text">Tap to switch Wi‑Fi on: ZTDash will connect by itself.</string>
     <string name="help_update_watch">⌚ Update the watch app</string>
     <string name="wear_update_title">Update the watch app</string>
-    <string name="wear_update_body">The phone sends the new watch app over Bluetooth, and you confirm the install on the watch. The watch must be connected and have RideScreen AA 2.2 or newer (older versions still need to be installed by hand once).</string>
+    <string name="wear_update_body">The phone sends the new watch app over Bluetooth, and you confirm the install on the watch. The watch must be connected and have ZTDash 2.2 or newer (older versions still need to be installed by hand once).</string>
     <string name="wear_update_latest">Latest version</string>
     <string name="wear_update_pick">Pick APK…</string>
     <string name="wear_update_downloading">Downloading the watch app…</string>
@@ -193,4 +192,4 @@
     <string name="tv_clips_none">Tick at least one clip</string>
     <string name="tv_look_drag">Drag the map, the speed or the title on the preview to put them where you like; the video will be made just like that.</string>
     <string name="tv_look_reset">↺ Default positions</string>
-</resources>
+    <string name="wear_update_this_build">This build (%1$s)</string></resources>

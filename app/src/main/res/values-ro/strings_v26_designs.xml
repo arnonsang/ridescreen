@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dash_design_clean">Clean</string>
+    <string name="dash_design_pit">Pit</string>
+    <string name="dash_design_classic">Classic</string>
+    <string name="dash_design_focus">Focus</string>
+    <string name="dash_design_window">Android Auto + date</string>
+    <string name="dash_design_led">LED</string>
+    <string name="dash_design_analog">Analogic</string>
+    <string name="dash_design_vfd">VFD</string>
+    <string name="dash_design_minimal">Minimal</string>
+    <string name="dash_design_cockpit">Cockpit</string>
+    <string name="dash_window_crop_title">Fereastra Android Auto: ascunde bara de jos</string>
+    <string name="dash_window_crop_off">Dezactivat</string>
+    <string name="dash_window_crop_small">Mică</string>
+    <string name="dash_window_crop_medium">Medie (implicit)</string>
+    <string name="dash_window_crop_large">Mare</string>
+    <string name="dash_window_crop_row">%1$s (%2$d %%)</string>
+    <string name="dash_window_crop_value">Ascunde %1$d %% din partea de jos</string>
+    <string name="dash_window_crop_done">Gata</string>
+    <string name="dash_window_crop_default">Implicit (%1$d %%)</string>
+</resources>

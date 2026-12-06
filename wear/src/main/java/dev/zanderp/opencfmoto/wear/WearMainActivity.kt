@@ -6,6 +6,10 @@ package dev.zanderp.opencfmoto.wear
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -33,9 +37,11 @@ import java.util.Locale
  * phone battery and media volume. Page 3: recent trips (tap one for its map). The bezel/crown
  * drives the Android Auto knob, except on the trips page where it scrolls the list.
  */
-class WearMainActivity : ComponentActivity(), MessageClient.OnMessageReceivedListener {
+class WearMainActivity : ComponentActivity(), MessageClient.OnMessageReceivedListener, SensorEventListener {
 
     private val handler = Handler(Looper.getMainLooper())
+    private val sensorManager by lazy { getSystemService(SENSOR_SERVICE) as SensorManager }
+    private var lastHeartSent = 0L
     private lateinit var pager: ViewPager2
     private lateinit var root: View
     private lateinit var dots: TextView
@@ -62,12 +68,43 @@ class WearMainActivity : ComponentActivity(), MessageClient.OnMessageReceivedLis
     private var parkPage: View? = null
     private var parkAgo: TextView? = null
     private var parkFind: View? = null
+    private var parkLock: TextView? = null
+
+    // v2.5 · lock from the watch: first tap arms, a second tap within LOCK_CONFIRM_MS sends.
+    private enum class LockStep { IDLE, CONFIRM, SENDING }
+    private var lockStep = LockStep.IDLE
+    private val lockReset = Runnable { setLockStep(LockStep.IDLE) }
+    private val lockTimeout = Runnable {
+        if (lockStep == LockStep.SENDING) {
+            setLockStep(LockStep.IDLE)
+            android.widget.Toast.makeText(this, R.string.lock_no_answer, android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
 
     private var stats: RideStats? = null
     private var statsAt = 0L
     private var ambient = false
     private var photoShown: Boolean? = null
     private var rotaryAcc = 0f
+    private var notificationPermissionRequested = false
+    private fun registerHeartRateSensor() {
+        sensorManager.getDefaultSensor(Sensor.TYPE_HEART_RATE)?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
+        }
+    }
+
+    private fun heartRatePermission(): String = if (Build.VERSION.SDK_INT >= 36) {
+        "android.permission.health.READ_HEART_RATE"
+    } else Manifest.permission.BODY_SENSORS
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33 && !notificationPermissionRequested &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionRequested = true
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+    }
 
     private val ambientObserver = AmbientLifecycleObserver(
         this,
@@ -122,32 +159,66 @@ class WearMainActivity : ComponentActivity(), MessageClient.OnMessageReceivedLis
             }
         })
 
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-        }
     }
 
     override fun onResume() {
         super.onResume()
         photoShown = null // the photo may have arrived while we were away
         Wearable.getMessageClient(this).addListener(this)
+        val permission = heartRatePermission()
+        val prefs = getSharedPreferences("wear_prefs", MODE_PRIVATE)
+        if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
+            registerHeartRateSensor()
+            HeartRateService.startIfWanted(this)   // visible now: Android accepts the health service
+            requestNotificationPermissionIfNeeded()
+        } else if (!prefs.getBoolean(KEY_HEART_ASKED, false)) {
+            // Ask once: onResume runs on every wrist raise, and a denied prompt must not come back each time.
+            prefs.edit().putBoolean(KEY_HEART_ASKED, true).apply()
+            requestPermissions(arrayOf(permission), 73)
+        } else {
+            requestNotificationPermissionIfNeeded()
+        }
         handler.removeCallbacks(subscribeTick)
         if (!ambient) handler.post(subscribeTick)
         root.requestFocus()
     }
 
     override fun onPause() {
+        sensorManager.unregisterListener(this)
         handler.removeCallbacks(subscribeTick)
         Wearable.getMessageClient(this).removeListener(this)
         super.onPause()
+    }
+
+    override fun onSensorChanged(event: SensorEvent) {
+        if (event.sensor.type != Sensor.TYPE_HEART_RATE || event.values.isEmpty()) return
+        val bpm = event.values[0].toInt()
+        val now = SystemClock.elapsedRealtime()
+        if (bpm in 30..240 && now - lastHeartSent >= 5_000L) {
+            lastHeartSent = now
+            PhoneLink.send(this, PhoneLink.PATH_HEART, "$bpm;${System.currentTimeMillis()}")
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 73) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) registerHeartRateSensor()
+            requestNotificationPermissionIfNeeded()
+        }
     }
 
     override fun onMessageReceived(event: MessageEvent) {
         if (event.path == PhoneLink.PATH_TRIPS) {
             val list = TripSummary.parseList(String(event.data, Charsets.UTF_8))
             runOnUiThread { showTrips(list) }
+            return
+        }
+        if (event.path == PhoneLink.PATH_LOCK_RESULT) {
+            val o = try { org.json.JSONObject(String(event.data, Charsets.UTF_8)) } catch (_: Exception) { return }
+            runOnUiThread { onLockResult(o.optBoolean("ok"), o.optString("text")) }
             return
         }
         if (event.path != PhoneLink.PATH_STATS) return
@@ -157,6 +228,14 @@ class WearMainActivity : ComponentActivity(), MessageClient.OnMessageReceivedLis
         // one-off /ocm/parked message was missed.
         try {
             val o = org.json.JSONObject(raw)
+            // Every snapshot (ride or idle) says whether the phone has the keyless lock set up; keep the last answer.
+            if (o.has("lock")) {
+                val avail = o.optBoolean("lock")
+                if (avail != lockAvailable()) {
+                    getSharedPreferences(LOCK_PREFS, MODE_PRIVATE).edit().putBoolean("available", avail).apply()
+                    runOnUiThread { render() }
+                }
+            }
             if (o.has("park")) {
                 val park = o.optString("park")
                 if (park != (PhoneLink.parkedRaw(this))) {
@@ -212,6 +291,8 @@ class WearMainActivity : ComponentActivity(), MessageClient.OnMessageReceivedLis
             ),
         )
         parkFind?.visibility = if (spot == null) View.GONE else View.VISIBLE
+        // Lock ends the trip, so the button is for the ride only (info page); hidden when there is no ride.
+        parkLock?.visibility = if (riding && lockAvailable()) View.VISIBLE else View.GONE
         // The main page has no room for one more line on a round screen (it was centred and
         // clipped off the bottom): when idle, the parking pill takes the max/avg row's place.
         rowMaxAvg?.visibility = if (show) View.GONE else View.VISIBLE
@@ -385,7 +466,7 @@ class WearMainActivity : ComponentActivity(), MessageClient.OnMessageReceivedLis
     }
 
     private fun compass(deg: Double): String {
-        val names = arrayOf("N", "NE", "E", "SE", "S", "SO", "O", "NO")
+        val names = resources.getStringArray(R.array.compass_points)
         val i = (((deg % 360 + 360) % 360 + 22.5) / 45.0).toInt() % 8
         return names[i]
     }
@@ -434,6 +515,10 @@ class WearMainActivity : ComponentActivity(), MessageClient.OnMessageReceivedLis
         tvBattery = v.findViewById(R.id.tv_battery)
         tvVolume = v.findViewById(R.id.tv_volume)
         tvParked = v.findViewById(R.id.tv_parked)
+        parkLock = v.findViewById<TextView>(R.id.info_lock).also { b ->
+            b.setOnClickListener { onLockTap() }
+        }
+        setLockStep(lockStep)
         render()
     }
 
@@ -526,6 +611,47 @@ class WearMainActivity : ComponentActivity(), MessageClient.OnMessageReceivedLis
         render()
     }
 
+    // ---- Lock from the watch (v2.5) ----
+
+    private fun lockAvailable(): Boolean = getSharedPreferences(LOCK_PREFS, MODE_PRIVATE).getBoolean("available", false)
+
+    private fun onLockTap() {
+        when (lockStep) {
+            LockStep.IDLE -> {
+                parkLock?.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                setLockStep(LockStep.CONFIRM)
+                handler.removeCallbacks(lockReset)
+                handler.postDelayed(lockReset, LOCK_CONFIRM_MS)
+            }
+            LockStep.CONFIRM -> {
+                handler.removeCallbacks(lockReset)
+                parkLock?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                setLockStep(LockStep.SENDING)
+                PhoneLink.send(this, PhoneLink.PATH_LOCK, "lock")
+                handler.removeCallbacks(lockTimeout)
+                handler.postDelayed(lockTimeout, LOCK_ANSWER_MS)
+            }
+            LockStep.SENDING -> Unit   // one at a time
+        }
+    }
+
+    private fun setLockStep(step: LockStep) {
+        lockStep = step
+        val b = parkLock ?: return
+        when (step) {
+            LockStep.IDLE -> { b.setText(R.string.lock_bike); b.setTextColor(0xFFF1F4EC.toInt()); b.isEnabled = true }
+            LockStep.CONFIRM -> { b.setText(R.string.lock_confirm); b.setTextColor(0xFFFF6B5E.toInt()); b.isEnabled = true }
+            LockStep.SENDING -> { b.setText(R.string.lock_sending); b.setTextColor(0xFF9E9E9E.toInt()); b.isEnabled = false }
+        }
+    }
+
+    private fun onLockResult(ok: Boolean, text: String) {
+        handler.removeCallbacks(lockTimeout)
+        setLockStep(LockStep.IDLE)
+        parkLock?.performHapticFeedback(if (ok) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.REJECT)
+        if (text.isNotBlank()) android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show()
+    }
+
     private inner class PagesAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
         private val layouts = intArrayOf(R.layout.page_trip, R.layout.page_pad, R.layout.page_info, R.layout.page_trips)
         override fun getItemCount() = layouts.size
@@ -547,6 +673,11 @@ class WearMainActivity : ComponentActivity(), MessageClient.OnMessageReceivedLis
     companion object {
         private const val PAGES = 4
         private const val PAGE_TRIPS = 3
+        private const val LOCK_PREFS = "wear_lock"
+        /** Second tap must come within this, or the Lock button goes back to normal. */
+        private const val LOCK_CONFIRM_MS = 3_000L
+        /** The phone needs up to ~15 s to find the box and confirm the lock. */
+        private const val LOCK_ANSWER_MS = 25_000L
         /** How long the last-ride card stays up after the ride ended. */
         private const val SUMMARY_MAX_AGE_MS = 3 * 3_600_000L
         private const val SUBSCRIBE_EVERY_MS = 4_000L
@@ -559,6 +690,8 @@ class WearMainActivity : ComponentActivity(), MessageClient.OnMessageReceivedLis
         /** Phone phases that mean "a connection is being made". */
         private val CONNECTING_PHASES = setOf("STARTING_AA", "AA_VIDEO_LIVE", "JOINING_WIFI", "PXC_CONNECTING", "RECONNECTING")
         private val COLOR_GREY = Color.parseColor("#9E9E9E")
+        private const val KEY_HEART_ASKED = "heart_permission_asked"
         private val COLOR_ACCENT = Color.parseColor("#D1A955")
     }
 }
+

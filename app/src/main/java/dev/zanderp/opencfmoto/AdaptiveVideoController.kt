@@ -21,7 +21,7 @@ import android.os.PowerManager
  * The two combine on bitrate by taking the smaller factor; fps is driven by thermal only (the link
  * fix is fewer bits per frame, not fewer frames).
  */
-data class AdaptiveDecision(val bitrate: Int, val fps: Int, val linkFactor: Float)
+data class AdaptiveDecision(val bitrate: Int, val fps: Int, val linkFactor: Float, val cleanTicks: Int = 0)
 
 object AdaptivePolicy {
     /** AIMD bounds for the link factor. */
@@ -52,12 +52,30 @@ object AdaptivePolicy {
         else -> minOf(baseFps, 12)
     }
 
-    /** AIMD step: shrink hard on congestion, grow gently when clean. */
-    fun nextLinkFactor(prev: Float, dropsThisTick: Int): Float =
+    /** Recovery after a bump (v2.7): +0.05 on the 1st-2nd clean tick in a row, +0.10 on the 3rd-4th, +0.20 from the 5th. */
+    const val LINK_INCREASE_MID = 0.10f
+    const val LINK_INCREASE_FAST = 0.20f
+
+    /** Link-factor increase for the [cleanStreak]-th clean tick in a row (this tick included, so at least 1). */
+    fun increaseStep(cleanStreak: Int): Float = when {
+        cleanStreak >= 5 -> LINK_INCREASE_FAST
+        cleanStreak >= 3 -> LINK_INCREASE_MID
+        else -> LINK_INCREASE_STEP
+    }
+
+    /** Clean ticks in a row after this tick: a congested tick resets it. */
+    fun nextCleanTicks(cleanBefore: Int, dropsThisTick: Int): Int =
+        if (dropsThisTick >= DROP_CONGESTION_THRESHOLD) 0 else cleanBefore + 1
+
+    /**
+     * AIMD step: shrink hard on congestion, grow when clean — faster the longer the clean run.
+     * [cleanTicksBefore] = clean ticks in a row before this one; 0 keeps the old +0.05 per clean tick.
+     */
+    fun nextLinkFactor(prev: Float, dropsThisTick: Int, cleanTicksBefore: Int = 0): Float =
         if (dropsThisTick >= DROP_CONGESTION_THRESHOLD)
             (prev * LINK_DECREASE).coerceAtLeast(LINK_MIN)
         else
-            (prev + LINK_INCREASE_STEP).coerceAtMost(LINK_MAX)
+            (prev + increaseStep(cleanTicksBefore + 1)).coerceAtMost(LINK_MAX)
 
     /**
      * Compute the next decision from the current inputs and the previous link factor. Deterministic
@@ -69,12 +87,13 @@ object AdaptivePolicy {
         thermalStatus: Int,
         prevLinkFactor: Float,
         dropsThisTick: Int,
+        cleanTicks: Int = 0,
     ): AdaptiveDecision {
-        val link = nextLinkFactor(prevLinkFactor, dropsThisTick)
+        val link = nextLinkFactor(prevLinkFactor, dropsThisTick, cleanTicks)
         val factor = minOf(thermalBitrateFactor(thermalStatus), link)
         val bitrate = (baseBitrate * factor).toInt().coerceIn(MIN_BITRATE.coerceAtMost(baseBitrate), baseBitrate)
         val fps = thermalFpsCap(thermalStatus, baseFps)
-        return AdaptiveDecision(bitrate, fps, link)
+        return AdaptiveDecision(bitrate, fps, link, nextCleanTicks(cleanTicks, dropsThisTick))
     }
 }
 
@@ -91,7 +110,14 @@ class AdaptiveVideoController(
         context.applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
     }
 
+    /** v2.5 option 1: a heat ceiling on top of whatever the controller decides (every power mode). */
+    private val heat = HeatGuard(context, log)
+    /** fps cap currently applied for heat in a fixed power mode (-1 = never touched). */
+    private var heatFps = -1
+
     private var linkFactor = AdaptivePolicy.LINK_MAX
+    /** Clean ticks in a row (0 after a congested tick): the longer the run, the faster the link factor recovers. */
+    private var cleanTicks = 0
     private var lastDropTotal = 0L
     private var appliedBitrate = -1
     private var appliedFps = -1
@@ -103,11 +129,14 @@ class AdaptiveVideoController(
     /** New session (or resume): forget prior link state so we start fresh at the user's target. */
     fun reset() {
         linkFactor = AdaptivePolicy.LINK_MAX
+        cleanTicks = 0
         lastDropTotal = 0L
         appliedBitrate = -1
         appliedFps = -1
         adapting = false
         autoAdapted = false
+        heatFps = -1
+        heat.reset()
     }
 
     /**
@@ -127,22 +156,48 @@ class AdaptiveVideoController(
         }
         val drops = (total - lastDropTotal).coerceAtLeast(0L).toInt()
         lastDropTotal = total
-        linkFactor = AdaptivePolicy.nextLinkFactor(linkFactor, drops)
-        val bitrate = (base * linkFactor).toInt().coerceIn(AdaptivePolicy.MIN_BITRATE.coerceAtMost(base), base)
+        linkFactor = AdaptivePolicy.nextLinkFactor(linkFactor, drops, cleanTicks)
+        cleanTicks = AdaptivePolicy.nextCleanTicks(cleanTicks, drops)
+        val linkBitrate = (base * linkFactor).toInt().coerceIn(AdaptivePolicy.MIN_BITRATE.coerceAtMost(base), base)
+        val bitrate = HeatPolicy.clampBitrate(linkBitrate, base, heat.cap)
         if (bitrate != appliedBitrate) {
             pipe.setEncoderBitrate(bitrate)
             appliedBitrate = bitrate
-            log("[adaptive-link] drops/tick=$drops link=${pct(linkFactor)} → ${bitrate / 1000}kbps (power ${VideoPrefs.power(context).label})")
+            log("[adaptive-link] drops/tick=$drops link=${pct(linkFactor)} → ${bitrate / 1000}kbps (power ${VideoPrefs.power(context).label})" +
+                if (bitrate < linkBitrate) " [heat cap]" else "")
         }
     }
 
+    /** Fixed power modes: the heat fps ceiling (AUTO applies its own thermal fps cap, with the same clamp). */
+    private fun heatFpsFixed(pipe: VideoPipeline) {
+        val modeFps = VideoPrefs.power(context).fps
+        val want = HeatPolicy.clampFps(modeFps, heat.cap)
+        if (want == heatFps) return
+        if (want < modeFps || heatFps in 0 until modeFps) pipe.setFrameCap(want)   // cap on, or restore after a cap
+        heatFps = want
+    }
+
+    /** A2 · the encoder is paused because the dash stopped pulling: don't learn anything from it. */
+    private var frozen = false
+
     fun onTick(pipeline: VideoPipeline?) {
         val pipe = pipeline ?: return
+        heat.tick()
+        if (pipe.isLinkPaused()) {
+            if (!frozen) { frozen = true; log("[adaptive] frozen — the dash isn't pulling") }
+            return
+        }
+        if (frozen) {
+            frozen = false
+            reset()   // back to the user's target; the drop counter is re-based on the next tick
+            log("[adaptive] unfrozen — starting again from the target bitrate")
+        }
 
         if (VideoPrefs.power(context) != PowerMode.AUTO) {
             // Rider switched to a fixed mode mid-session: hand the rate back once.
             if (adapting && autoAdapted) restoreFixed(pipe)
             linkOnly(pipe)
+            heatFpsFixed(pipe)
             return
         }
         autoAdapted = true
@@ -164,20 +219,26 @@ class AdaptiveVideoController(
             thermalStatus = status,
             prevLinkFactor = linkFactor,
             dropsThisTick = dropsThisTick,
+            cleanTicks = cleanTicks,
         )
         linkFactor = d.linkFactor
+        cleanTicks = d.cleanTicks
+        // Heat ceiling on top of the decision (AUTO already sheds for heat with the same table; the clamp is the
+        // sampled value, so the two agree and the lower one wins).
+        val bitrate = HeatPolicy.clampBitrate(d.bitrate, base, heat.cap)
+        val fps = HeatPolicy.clampFps(d.fps, heat.cap)
 
-        if (d.bitrate != appliedBitrate) {
-            pipe.setEncoderBitrate(d.bitrate)
-            appliedBitrate = d.bitrate
+        if (bitrate != appliedBitrate) {
+            pipe.setEncoderBitrate(bitrate)
+            appliedBitrate = bitrate
             adapting = true
-            log("[adaptive] thermal=${thermalName(status)} drops/tick=$dropsThisTick link=${pct(linkFactor)} → ${d.bitrate / 1000}kbps")
+            log("[adaptive] thermal=${thermalName(status)} drops/tick=$dropsThisTick link=${pct(linkFactor)} → ${bitrate / 1000}kbps")
         }
-        if (d.fps != appliedFps) {
-            pipe.setFrameCap(d.fps)
-            appliedFps = d.fps
+        if (fps != appliedFps) {
+            pipe.setFrameCap(fps)
+            appliedFps = fps
             adapting = true
-            log("[adaptive] thermal=${thermalName(status)} → ${d.fps}fps")
+            log("[adaptive] thermal=${thermalName(status)} → ${fps}fps")
         }
     }
 

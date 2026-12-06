@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dash_design_clean">Clean</string>
+    <string name="dash_design_pit">Pit</string>
+    <string name="dash_design_classic">Classic</string>
+    <string name="dash_design_focus">Focus</string>
+    <string name="dash_design_window">Android Auto + ข้อมูล</string>
+    <string name="dash_design_led">LED</string>
+    <string name="dash_design_analog">อนาล็อก</string>
+    <string name="dash_design_vfd">VFD</string>
+    <string name="dash_design_minimal">มินิมอล</string>
+    <string name="dash_design_cockpit">ห้องนักบิน</string>
+    <string name="dash_window_crop_title">หน้าต่าง Android Auto: ซ่อนแถบด้านล่าง</string>
+    <string name="dash_window_crop_off">ปิด</string>
+    <string name="dash_window_crop_small">เล็ก</string>
+    <string name="dash_window_crop_medium">กลาง (ค่าเริ่มต้น)</string>
+    <string name="dash_window_crop_large">ใหญ่</string>
+    <string name="dash_window_crop_row">%1$s (%2$d %%)</string>
+    <string name="dash_window_crop_value">ซ่อน %1$d %% ด้านล่าง</string>
+    <string name="dash_window_crop_done">เสร็จ</string>
+    <string name="dash_window_crop_default">ค่าเริ่มต้น (%1$d %%)</string>
+</resources>

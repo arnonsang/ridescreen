@@ -11,6 +11,8 @@ import android.app.Service
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
@@ -37,6 +39,10 @@ class AndroidAutoService : Service() {
     private var receiver: AaReceiver? = null
     private var mediaButtons: MediaButtonBridge? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    /** True while the service wants the CPU wake lock (taken, not released on purpose): see [renewExpiredLocks]. */
+    private var wakeLockWanted = false
+    private var lastLockRenewAt = 0L
+    private var lastScreenRenewAt = 0L
     /** Dim screen wake while GPX Presentation is up (VirtualDisplay stalls if the phone sleeps hard). */
     private var screenWakeLock: PowerManager.WakeLock? = null
     // Wi-Fi locks that keep the bike link fast for the whole streaming session (see [acquireWifiLocks]).
@@ -69,6 +75,9 @@ class AndroidAutoService : Service() {
             // Notification "Stop" — same full teardown as the main screen's Stop button.
             ACTION_STOP -> {
                 LogBus.log("[AA] Stop tapped from notification")
+                // If this start was a startForegroundService(), Android kills the app unless the
+                // service goes foreground first, even to stop (2.3 crash, 31 Oct). Harmless otherwise.
+                try { tryStartAsForeground(allowMicrophone = false) } catch (_: Exception) {}
                 fullTeardown()
                 return START_NOT_STICKY
             }
@@ -82,6 +91,8 @@ class AndroidAutoService : Service() {
                 ensureMediaButtons()
                 startWatchdog()
                 isRunning = true
+                pwrSessionStart()
+                ObdLive.start(this)
                 applyGpxScreenWake(true)
                 reacquireLocks()
                 AppHttp.ensureCellularUplink()
@@ -109,7 +120,20 @@ class AndroidAutoService : Service() {
         startReceiver()
         startWatchdog()
         isRunning = true
+        pwrSessionStart()
+        ObdLive.start(this)   // no-op unless the rider turned on continuous OBD reading
         return START_STICKY
+    }
+
+    private val tickFailLogAt = HashMap<String, Long>()
+
+    /** Logs a watchdog tick failure, at most once per 30 s per tick name. */
+    private fun logTickFailure(name: String, e: Exception) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val last = tickFailLogAt[name]
+        if (last != null && now - last < 30_000L) return
+        tickFailLogAt[name] = now
+        LogBus.log("[WD] tick$name failed: $e")
     }
 
     /**
@@ -125,10 +149,14 @@ class AndroidAutoService : Service() {
         watchdogHandler.postDelayed(object : Runnable {
             override fun run() {
                 if (!isRunning) return
-                try { tickReconnectSupervisor() } catch (_: Exception) {}
-                try { tickWatchdog() } catch (_: Exception) {}
-                try { adaptive.onTick(pipeline) } catch (_: Exception) {}
-                try { tickTripLogging() } catch (_: Exception) {}
+                try { tickReconnectSupervisor() } catch (e: Exception) { logTickFailure("ReconnectSupervisor", e) }
+                ObdLive.linkLost = wifiDownSince != 0L && !aaParked
+                try { tickWatchdog() } catch (e: Exception) { logTickFailure("Watchdog", e) }
+                try { adaptive.onTick(pipeline) } catch (e: Exception) { logTickFailure("Adaptive", e) }
+                try { tickTripLogging() } catch (e: Exception) { logTickFailure("TripLogging", e) }
+                try { renewExpiredLocks() } catch (e: Exception) { logTickFailure("LockRenewal", e) }
+                try { tickPocketDim() } catch (e: Exception) { logTickFailure("PocketDim", e) }
+                try { tickBatteryLog() } catch (e: Exception) { logTickFailure("BatteryLog", e) }
                 watchdogHandler.postDelayed(this, WATCHDOG_TICK_MS)
             }
         }, WATCHDOG_TICK_MS)
@@ -147,6 +175,73 @@ class AndroidAutoService : Service() {
         if (++persistTicks % 6 == 0) try { CrashGuard.persistSessionAsync(this) } catch (_: Exception) {}
     }
     private var persistTicks = 0
+
+    // Battery MEASUREMENT logs (log only, no behaviour): see [BatteryLog].
+    private var pwrStartAt = 0L
+    private var pwrStartLevel = -1
+    private var pwrLastAt = 0L
+    private var pwrParkedAt = 0L
+    private var pwrParkedLevel = -1
+    private var pwrParkedLogged25 = false
+    private var vidLastAt = 0L
+    private var vidLastFrames = -1L
+
+    /** Sticky ACTION_BATTERY_CHANGED: no permission, no receiver. Returns (percent or -1, charging). */
+    private fun readBattery(): Pair<Int, Boolean> {
+        val i = try { registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) } catch (_: Exception) { null }
+            ?: return Pair(-1, false)
+        val pct = BatteryLog.percent(i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), i.getIntExtra(BatteryManager.EXTRA_SCALE, -1))
+        val st = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val charging = st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL ||
+            i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
+        return Pair(pct, charging)
+    }
+
+    private fun pwrSessionStart() {
+        if (pwrStartAt != 0L) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val (lv, ch) = readBattery()
+        pwrStartAt = now; pwrStartLevel = lv; pwrLastAt = now
+        LogBus.log(BatteryLog.pwrLine("start", 0L, lv, lv, ch))
+    }
+
+    private fun pwrLog(label: String) {
+        if (pwrStartAt == 0L) return
+        val (lv, ch) = readBattery()
+        LogBus.log(BatteryLog.pwrLine(label, android.os.SystemClock.elapsedRealtime() - pwrStartAt, pwrStartLevel, lv, ch))
+    }
+
+    /** Parked-wait lines count from the moment of parking and give the change since then. */
+    private fun pwrParkedLog(label: String) {
+        if (pwrParkedAt == 0L) return
+        val (lv, ch) = readBattery()
+        LogBus.log(BatteryLog.pwrLine(label, android.os.SystemClock.elapsedRealtime() - pwrParkedAt, pwrParkedLevel, lv, ch))
+    }
+
+    private fun tickBatteryLog() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (aaParked) {
+            if (!pwrParkedLogged25 && pwrParkedAt != 0L && now - pwrParkedAt >= BatteryLog.PARKED_AT_MS) {
+                pwrParkedLogged25 = true
+                pwrParkedLog("parked-wait")
+            }
+            return
+        }
+        if (pwrStartAt != 0L && BatteryLog.due(pwrLastAt, now, BatteryLog.PROJECTING_EVERY_MS)) {
+            pwrLastAt = now
+            pwrLog("projecting")
+        }
+        val p = pipeline
+        if (ConnectionState.phase != Phase.STREAMING || p == null) { vidLastFrames = -1L; return }
+        if (vidLastFrames < 0L) { vidLastFrames = p.pullStats()[0]; vidLastAt = now; return }
+        if (!BatteryLog.due(vidLastAt, now, BatteryLog.VIDEO_EVERY_MS)) return
+        val frames = p.pullStats()[0]
+        val power = VideoPrefs.power(this)
+        if (frames >= vidLastFrames) {
+            LogBus.log(BatteryLog.videoLine(BatteryLog.fps(frames - vidLastFrames, now - vidLastAt), power.fps, power.name))
+        }
+        vidLastFrames = frames; vidLastAt = now
+    }
 
     private fun tickWatchdog() {
         if (!AppSettings.autoRecovery(this)) return
@@ -182,7 +277,7 @@ class AndroidAutoService : Service() {
     private fun tickReconnectSupervisor() {
         if (ConnectionState.phase == Phase.STREAMING) sawStream = true
         if (!AppSettings.autoRecovery(this)) return
-        if (!isRunning || aaParked || !sawStream) return
+        if (!isRunning || aaParked) return
         // Never tear down while the Map / GPX Presentation is live — backgrounding or a brief
         // Wi‑Fi blip must not kill the dash map (wake lock + VirtualDisplay stay up).
         if (GpxSession.active) {
@@ -210,7 +305,7 @@ class AndroidAutoService : Service() {
             else if (AppSettings.autoDisconnect(this) && now - wifiDownSince > AUTO_DISCONNECT_MS && !ridingNow()) {
                 autoDisconnect(now - wifiDownSince)
             }
-            else if (now - wifiDownSince > GRACE_MS) parkAa()
+            else if (now - wifiDownSince > ParkPolicy.graceMs(sawStream)) parkAa()
         } else {
             if (wifiDownSince != 0L) {
                 LogBus.log("[AA] bike transport recovered (ap=$apConnected p2p=$p2pConnected)")
@@ -247,17 +342,28 @@ class AndroidAutoService : Service() {
             applyGpxScreenWake(true)
             LogBus.log("[GPX] keeping wake locks — map session still active")
         } else {
+            wakeLockWanted = false
             try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
             releaseScreenWake()
             releaseWifiLocks()   // parked: let the radio idle again while we wait for the bike
+            ObdLive.linkLost = false
+            try { ObdLive.stop() } catch (_: Exception) {}   // no classic-BT searching for an unpowered adapter; restarted on resume
+            LogBus.log("[OBD] live reader paused while parked")
         }
     }
 
     private fun parkAa() {
         if (aaParked) return
         aaParked = true
-        LogBus.log("[AA] bike Wi-Fi gone > ${GRACE_MS / 1000}s — parking Android Auto to save battery; watching for the bike")
-        ConnectionState.set(Phase.WAITING_FOR_BIKE, "will resume when the bike is back")
+        pwrLog("parked")
+        pwrParkedAt = android.os.SystemClock.elapsedRealtime()
+        pwrParkedLevel = readBattery().first
+        pwrParkedLogged25 = false
+        LogBus.log(
+            if (sawStream) "[AA] bike Wi-Fi gone > ${GRACE_MS / 1000}s — parking Android Auto to save battery; watching for the bike"
+            else "[AA] bike never linked in ${ParkPolicy.NEVER_LINKED_MS / 1000}s — parking Android Auto to save battery; watching for the bike",
+        )
+        ConnectionState.set(Phase.WAITING_FOR_BIKE, getString(R.string.status_resume_when_bike_back))
         tearDownAaKeepService()
         updateNotification(
             "Waiting for bike",
@@ -274,9 +380,12 @@ class AndroidAutoService : Service() {
     private fun doResume() {
         if (!aaParked) return
         aaParked = false
+        pwrParkedLog("parked-wait resumed")
+        pwrParkedAt = 0L
         wifiDownSince = 0L
         resumeSteadyReached = false
         LogBus.log("[AA] bike Wi-Fi back — resuming Android Auto (auto attempt)")
+        try { ObdLive.start(this) } catch (_: Exception) {}   // no-op unless continuous OBD reading is on
         // Reset the trailing detail (the park set it to "will resume…") back to the bike name so it
         // doesn't linger onto STREAMING as "Connected … — will resume when the bike is back".
         ConnectionState.set(Phase.STARTING_AA, BikeMemory.lastBikeName(applicationContext) ?: "")
@@ -320,6 +429,47 @@ class AndroidAutoService : Service() {
     }
 
     /** (Re)acquire every lock the streaming session needs to stay alive backgrounded / screen-off. */
+    /**
+     * A9 · the CPU and screen wake locks carry a 4 h ceiling and expire silently on a longer ride, and only
+     * events (start, resume, reconnect) took them again. Called from the watchdog tick: renew a lock that
+     * expired while it was still wanted. A lock released on purpose (parked, stopping) stays released.
+     */
+    private fun renewExpiredLocks() {
+        if (!isRunning) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (LockRenewal.due(wakeLockWanted, wakeLock?.isHeld == true, now, lastLockRenewAt)) {
+            lastLockRenewAt = now
+            LogBus.log("[AA] CPU wake lock expired (4 h ceiling) — taking it again")
+            reacquireLocks()
+        }
+        if (GpxSession.active && LockRenewal.due(true, screenWakeLock?.isHeld == true, now, lastScreenRenewAt)) {
+            lastScreenRenewAt = now
+            LogBus.log("[GPX] screen wake lock expired (4 h ceiling) — taking it again")
+            applyGpxScreenWake(true)
+        }
+    }
+
+    /** A1 · cover the (still lit) phone screen with a minimum-brightness black overlay while pocketed in map mode. */
+    private fun tickPocketDim() {
+        val canDraw = android.provider.Settings.canDrawOverlays(this)
+        val enabled = AppSettings.pocketDim(this)
+        val gpx = GpxSession.active
+        val bg = AppVisibility.backgroundForMs()
+        if (PocketCover.covering) {
+            if (PocketDim.shouldUncover(enabled, gpx, canDraw, AppVisibility.inForeground, true)) {
+                val why = when {
+                    !enabled -> "disabled"
+                    !gpx -> "no-map"
+                    !canDraw -> "no-permission"
+                    else -> "app-foreground"
+                }
+                PocketCover.hide(why)
+            }
+        } else if (PocketDim.shouldCover(enabled, gpx, canDraw, bg, PocketCover.sinceDismissMs(), false)) {
+            PocketCover.show(this)
+        }
+    }
+
     private fun reacquireLocks() {
         try {
             if (wakeLock == null) {
@@ -328,7 +478,8 @@ class AndroidAutoService : Service() {
                     .apply { setReferenceCounted(false) }
             }
             if (wakeLock?.isHeld != true) wakeLock?.acquire(4 * 60 * 60 * 1000L)
-        } catch (_: Exception) {}
+            wakeLockWanted = true
+        } catch (e: Exception) { LogBus.log("[AA] wake lock failed: $e") }
         acquireWifiLocks()
     }
 
@@ -363,6 +514,7 @@ class AndroidAutoService : Service() {
     }
 
     private fun releaseScreenWake() {
+        PocketCover.hide("map mode ended")
         try {
             screenWakeLock?.let { if (it.isHeld) it.release() }
         } catch (_: Exception) {
@@ -396,7 +548,7 @@ class AndroidAutoService : Service() {
             if (wifiLockLowLatency?.isHeld != true) { wifiLockLowLatency?.acquire(); acquired = true }
             if (wifiLockHighPerf?.isHeld != true) { wifiLockHighPerf?.acquire(); acquired = true }
             if (acquired) LogBus.log("[AA] Wi-Fi locks held (high-perf + low-latency) — keeping the bike link hot")
-        } catch (_: Exception) {}
+        } catch (e: Exception) { LogBus.log("[AA] Wi-Fi lock failed: $e") }
     }
 
     private fun releaseWifiLocks() {
@@ -461,6 +613,9 @@ class AndroidAutoService : Service() {
      * @param allowMicrophone include mic type when RECORD_AUDIO is granted (skip on sticky/bg restart)
      * @return false if every typed attempt failed — caller should [stopSelf] + START_NOT_STICKY
      */
+    @Volatile private var hasLocationType = false
+    @Volatile private var hasMicType = false
+
     fun updateForegroundType(allowMicrophone: Boolean = true): Boolean {
         val notification = buildNotification(
             getString(R.string.notif_aa_title),
@@ -503,6 +658,15 @@ class AndroidAutoService : Service() {
             try {
                 startForeground(NOTIF_ID, notification, fgType)
                 LogBus.log("[AA] foreground service type updated (fgType=$fgType, mic=$hasMicrophone)")
+                hasLocationType = fgType and ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION != 0
+                hasMicType = fgType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0
+                if (hasLocation && !hasLocationType) {
+                    // Started from the background (Bluetooth auto-start, phone in the pocket): Android
+                    // refuses the location type, GPS gets throttled and the trip is lost. Ask for one tap:
+                    // opening the app lets [regainForegroundTypes] claim location again.
+                    LogBus.log("[trip] no location FGS type (app in background) — asking the rider to tap the notification")
+                    updateNotification(getString(R.string.notif_aa_title), getString(R.string.notif_tap_for_trip))
+                }
                 return true
             } catch (e: Exception) {
                 lastError = e
@@ -523,6 +687,9 @@ class AndroidAutoService : Service() {
         }
         reacquireLocks()
         LogBus.log("[AA] foreground service up (wake + Wi-Fi locks held)")
+        // Ask for the weather now: the welcome card is drawn as soon as the dash attaches, before
+        // RideExtras.onSession runs (12 Nov log: card at 19:13:11, weather cached at 19:13:21).
+        try { DashCards.refreshWeather(applicationContext) } catch (_: Exception) {}
         return true
     }
 
@@ -653,6 +820,9 @@ class AndroidAutoService : Service() {
                 return
             }
             LogBus.log("[AA] session dropped — receiver still listening for reconnect")
+            // Android 16 blocks the self-mode Activity trigger below ("Permission Denial"), so also
+            // re-arm the :5277 head-unit-server dial — the AA 17.4 path that recovers a dropped session.
+            receiver?.redialHeadUnitServer()
             if (BikeLink.takeAaDropRetry()) {
                 LogBus.log("[AA] re-triggering self-mode after handshake drop")
                 try {
@@ -762,6 +932,11 @@ class AndroidAutoService : Service() {
     }
 
     override fun onDestroy() {
+        if (aaParked) pwrParkedLog("parked-wait abandoned")
+        pwrLog("ended")
+        pwrStartAt = 0L; pwrParkedAt = 0L
+        ObdLive.linkLost = false   // static: must not carry the grace state into the next service start
+        try { ObdLive.stop() } catch (_: Exception) {}
         isRunning = false
         aaParked = false
         if (active === this) active = null
@@ -778,8 +953,10 @@ class AndroidAutoService : Service() {
         AaVideoBridge.pipeline = null
         try { pipeline?.stop() } catch (_: Exception) {}
         pipeline = null
+        wakeLockWanted = false
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
         wakeLock = null
+        PocketCover.hide("service stopping")
         releaseScreenWake()
         releaseWifiLocks()
         wifiLockLowLatency = null
@@ -797,7 +974,7 @@ class AndroidAutoService : Service() {
         private const val STALL_MS = 8_000L            // no frames this long while STREAMING = stalled
         private const val ACTION_COOLDOWN_MS = 20_000L // min gap between forced reconnects
         private const val ERROR_COOLDOWN_MS = 20_000L  // min gap between re-arm attempts after ERROR
-        private const val GRACE_MS = 180_000L          // SoftAP blinks; 60s was parking mid-ride
+        private const val GRACE_MS = ParkPolicy.AFTER_STREAM_MS   // SoftAP blinks; 60s was parking mid-ride
         private const val RESUME_STEADY_TIMEOUT_MS = 12_000L // wait for AA video before falling back
         private const val AUTO_DISCONNECT_MS = 45_000L       // bike gone this long while not riding: stop
         private const val RIDING_MIN_SPEED_MS = 3f           // ~11 km/h: above walking pace
@@ -841,11 +1018,31 @@ class AndroidAutoService : Service() {
          * the foreground path.
          */
         fun notifyForegroundResuming() {
-            active?.let { it.aaParked = false; it.wifiDownSince = 0L; it.reacquireLocks() }
+            active?.let { it.aaParked = false; it.wifiDownSince = 0L; it.reacquireLocks(); try { ObdLive.start(it) } catch (_: Exception) {} }
         }
 
         fun updateForegroundType() {
             active?.updateForegroundType(allowMicrophone = true)
+        }
+
+        /**
+         * The app is on screen: if the service was promoted from the background without location
+         * (or mic) type, claim them now so the trip records with full GPS. No-op when already held.
+         */
+        @Volatile private var lastRegainAt: Long? = null
+
+        fun regainForegroundTypes(ctx: Context) {
+            val svc = active ?: return
+            // Opening the app calls this several times within ~0.1 s; each re-ran startForeground.
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (!ReclaimDebounce.shouldRun(lastRegainAt, now)) return
+            lastRegainAt = now
+            val wantLoc = ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val wantMic = ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            if ((wantLoc && !svc.hasLocationType) || (wantMic && !svc.hasMicType)) {
+                LogBus.log("[AA] app opened — re-claiming foreground types (location=${svc.hasLocationType}, mic=${svc.hasMicType})")
+                svc.updateForegroundType(allowMicrophone = true)
+            }
         }
 
         fun upgradeForegroundForMicrophone() {

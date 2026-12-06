@@ -18,6 +18,7 @@ import android.text.method.ScrollingMovementMethod
 import android.view.KeyEvent
 import android.view.View
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -70,14 +71,14 @@ class MainActivity : AppCompatActivity() {
             log("QR scan cancelled")
             return@registerForActivityResult
         }
-        log("QR raw: $raw")
+        log("QR raw: ${QrData.loggableRaw(raw)}")
         val qr = QrData.parse(raw)
         if (qr == null) {
             val hint = QrData.parseFailureHint(raw)
-            log("QR parse FAILED — missing ssid/pwd?" + (hint?.let { " ($it)" } ?: ""))
+            log("QR parse FAILED — missing ssid/pwd?" + (hint?.let { " (@${resources.getResourceEntryName(it)})" } ?: ""))
             Toast.makeText(
                 this,
-                hint ?: getString(R.string.main_invalid_qr),
+                getString(hint ?: R.string.main_invalid_qr),
                 Toast.LENGTH_LONG,
             ).show()
             return@registerForActivityResult
@@ -156,6 +157,10 @@ class MainActivity : AppCompatActivity() {
      */
     private fun tearDownForModeSwitch(clearMap: Boolean, clearMirror: Boolean) {
         log("→ mode switch: stop previous projection (keep Wi‑Fi)")
+        // Why each attempt restarts (350D/350E support, 5 Nov 2026): every restart in those logs came
+        // from the rider tapping Connect/Mirror after an error, not from the watchdog.
+        log("[RESTART] new projection requested · state was '${ConnectionState.phase.logLabel}'" +
+            if (P2pClientDiscovery.isActive) " · Wi‑Fi Direct discovery had been waiting ${P2pClientDiscovery.elapsedText()} s" else "")
         try { AaVideoBridge.onSteadyVideo = null } catch (_: Exception) {}
         AaVideoBridge.pipeline = null
         AaVideoBridge.touchSink = null
@@ -401,7 +406,7 @@ class MainActivity : AppCompatActivity() {
         if (thenStop && saved && live) {
             log("→ Park with photo: photo taken — saving the spot and disconnecting")
             Parking.saveNow(this)
-            stopEverything()
+            DashCards.farewell(this) { stopEverything() }
         } else if (thenStop && !saved) {
             log("→ Park with photo: no photo taken — staying connected")
         }
@@ -562,6 +567,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == BackgroundLocationAsk.REQ) {
+            log(if (BackgroundLocationAsk.granted(this)) "→ location allowed all the time — trips record with the phone in the pocket"
+                else "→ background location not allowed — open the app once per ride to record the trip")
+            return
+        }
         if (requestCode == REQ_MIC_FOR_AA) {
             val ok = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             log(if (ok) "→ microphone allowed — voice commands will work" else "→ microphone denied — voice commands won't work")
@@ -708,13 +718,10 @@ class MainActivity : AppCompatActivity() {
         try {
             androidx.appcompat.app.AlertDialog.Builder(this)
                 .setTitle(R.string.main_crash_title)
-                .setMessage(
-                    "OpenCfMoto closed unexpectedly last time. The log and crash report were saved — " +
-                        "open Logs and tap Share Logs so we can see what happened.",
-                )
-                .setPositiveButton("Share Logs") { _, _ -> shareLog() }
-                .setNegativeButton("Keep logs") { _, _ -> }
-                .setNeutralButton("Dismiss") { _, _ -> CrashGuard.clearCrash(this) }
+                .setMessage(R.string.crash_dialog_message)
+                .setPositiveButton(R.string.crash_dialog_share) { _, _ -> shareLog() }
+                .setNegativeButton(R.string.crash_dialog_keep) { _, _ -> }
+                .setNeutralButton(R.string.crash_dialog_dismiss) { _, _ -> CrashGuard.clearCrash(this) }
                 .show()
         } catch (e: Exception) {
             log("crash recovery UI failed: $e")
@@ -754,7 +761,7 @@ class MainActivity : AppCompatActivity() {
                                     "Single app — that app must stay on screen; Android sends no frames " +
                                     "in the background. Prefer GPX / Tracks or Android Auto for pocket use.\n\n" +
                                     "Bike touch does not drive mirrored apps. Continue connects and " +
-                                    "sends OpenCfMoto to the background.",
+                                    "sends ZTDash to the background.",
                             )
                             .setPositiveButton("Continue") { _, _ -> startMirrorLink() }
                             .setCancelable(false)
@@ -779,6 +786,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppSettings.applyToHolder(this)
+        DashboardMode.publishShortcut(this)
         enableEdgeToEdge()
         setContentView(R.layout.activity_main)
         ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.main)) { v, insets ->
@@ -806,8 +814,6 @@ class MainActivity : AppCompatActivity() {
             "v${BuildConfig.VERSION_NAME}"
         // v2.2 home (proposal A): "Más" row icons + the tiles (icon bubble, title, live detail).
         (findViewById<View>(R.id.btn_gpx) as? MaterialButton)?.setIconResource(R.drawable.ic_place)
-        (findViewById<View>(R.id.btn_mirror_start) as? MaterialButton)?.setIconResource(R.drawable.ic_cast)
-        (findViewById<View>(R.id.btn_aa_start) as? MaterialButton)?.setIconResource(R.drawable.ic_qr)
         (findViewById<View>(R.id.btn_devices) as? MaterialButton)?.setIconResource(R.drawable.ic_devices)
         (findViewById<View>(R.id.btn_controls_more) as? MaterialButton)?.setIconResource(R.drawable.ic_tune)
         (findViewById<View>(R.id.btn_setup) as? MaterialButton)?.setIconResource(R.drawable.ic_settings)
@@ -818,13 +824,15 @@ class MainActivity : AppCompatActivity() {
         LogBus.listener = { line ->
             runOnUiThread {
                 logView.append("$line\n")
+                // The buffer may hold 1.5 MB; the TextView keeps its own, smaller limit.
+                if (logView.length() > 300_000) logView.text = logView.text.let { it.subSequence(it.length - 200_000, it.length) }
                 logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
             }
         }
         // Application already hydrated a prior session/crash into LogBus — show it in the view.
         val prior = LogBus.snapshot()
         if (prior.isNotBlank()) {
-            logView.text = prior
+            logView.text = if (prior.length > 200_000) prior.substring(prior.length - 200_000) else prior
             logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
         }
         maybeShowCrashRecovery()
@@ -877,13 +885,14 @@ class MainActivity : AppCompatActivity() {
                     log("→ Cancel tap ${since} ms after starting — ignored (lock ${CANCEL_LOCK_MS} ms)")
                     return@setOnClickListener
                 }
-                stopEverything()
+                DashCards.farewell(this) { stopEverything() }
                 return@setOnClickListener
             }
             if (DependencyPrompt.showForConnect(this, forScan = false)) {
                 log("→ Connect blocked — missing dependencies (see dialog)")
                 return@setOnClickListener
             }
+            LockHold.release(this, "Connect tapped")
             val saved = BikeMemory.lastQr(this)
             if (saved != null) {
                 log("→ Connect: reusing saved bike '${BikeMemory.lastBikeName(this)}' (no scan needed)")
@@ -891,6 +900,7 @@ class MainActivity : AppCompatActivity() {
                 ProjectionHolder.projection = null
                 GpxSession.clear()
                 ensureLocationPermission()
+                PkeUnlockUi.unlockWithConnect(applicationContext)
                 startAaFlow(saved)
             } else {
                 log("→ Connect: no saved bike — scan the dash QR.")
@@ -917,7 +927,8 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<View?>(R.id.nav_trips)?.setOnClickListener { TripsListActivity.start(this) }
         findViewById<View?>(R.id.nav_screen)?.setOnClickListener { RideScreenActivity.start(this) }
-        findViewById<View?>(R.id.nav_garage)?.setOnClickListener { GarageActivity.start(this) }
+        // Garage, keyless key (unlock / lock / seat / fuel cap), OBD and crash alert live in the Bike hub.
+        findViewById<View?>(R.id.nav_garage)?.setOnClickListener { startActivity(Intent(this, BikeHubActivity::class.java)) }
         findViewById<View?>(R.id.nav_setup)?.setOnClickListener { SetupActivity.start(this) }
         (findViewById<View?>(R.id.btn_ride_screen) as? MaterialButton)?.apply {
             setIconResource(R.drawable.ic_tile_screen)
@@ -934,6 +945,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // 2.6 menus: "Cuadro" (picture of the dash) and "Mando" (D-pad) are the same screen, Mando unfolded or not.
         findViewById<View>(R.id.btn_hud_view).setOnClickListener { startActivity(Intent(this, HudViewActivity::class.java)) }
         findViewById<View>(R.id.btn_controls).setOnClickListener { startActivity(Intent(this, ControlsActivity::class.java)) }
         findViewById<Button>(R.id.btn_navigate).setOnClickListener { navigateToTyped() }
@@ -1011,7 +1023,9 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btn_share_log).setOnClickListener { shareLog() }
 
         findViewById<Button>(R.id.btn_setup).setOnClickListener { SetupActivity.start(this) }
-        findViewById<View>(R.id.btn_hero_menu).setOnClickListener { SetupActivity.start(this) }
+        // Menus: tapping the bike header opens the Garage; Help lives in Settings (first row); tabs at the bottom.
+        findViewById<View>(R.id.hero_card).setOnClickListener { GarageActivity.start(this) }
+        HubHooks.stopEverything = { stopEverything() }
         findViewById<View>(R.id.btn_trips_list).setOnClickListener { TripsListActivity.start(this) }
         findViewById<View>(R.id.brand_title).setOnClickListener { AboutActivity.start(this) }
         findViewById<View>(R.id.btn_about_page).setOnClickListener { AboutActivity.start(this) }
@@ -1033,6 +1047,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btn_clear).setOnClickListener {
             LogBus.clear()
             CrashGuard.clearSession(this)
+            DiskLog.clearAll()
             logView.text = ""
             LogBus.logSessionBanner()
         }
@@ -1060,6 +1075,9 @@ class MainActivity : AppCompatActivity() {
         statsHandler.removeCallbacks(todayTicker)
         statsHandler.removeCallbacks(husTicker)
         statsHandler.removeCallbacks(pkeTicker)
+        resumedNow = false
+        PkeBattery.onEngineChanged = null
+        LogBus.log("[UI] paused (live voltage stops)")
         CrashGuard.persistSession(this)
         super.onPause()
     }
@@ -1089,7 +1107,21 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         Support.onResume(this)
+        // The parking widget has no periodic refresh: redraw it (distance from here) whenever the app opens.
+        try { ParkingWidget.updateAll(this) } catch (_: Exception) {}
+        // "Mirror" is picked on the Cuadro screen, which closes and hands the tap over to this Activity.
+        if (HubHooks.mirrorPending) { HubHooks.mirrorPending = false; onMirrorPressed() }
+        // Settings ▸ Help: the same menu (and callbacks) the "?" icon on Home used to open.
+        if (HubHooks.helpPending) {
+            HubHooks.helpPending = false
+            HelpMenu.show(this, shareLogs = { shareLog() }, reportProblem = { reportProblem() }, extras = helpExtras())
+        }
+        // Mirror ended while we were away (Stop, bike gone for 20 min, a crash): never leave the phone stuck in landscape.
+        if (ProjectionHolder.projection == null) MirrorOrientationLock.clear(this)
+        try { AndroidAutoService.regainForegroundTypes(this) } catch (_: Exception) {}
+        try { BackgroundLocationAsk.maybeAsk(this) } catch (_: Exception) {}
         renderQuickDestinations()
+        renderDashCard(redrawPreview = true)
         // Back from the app's permission page / Bluetooth / Wi‑Fi settings: carry on with Connect.
         if (pendingAaQr != null && dev.zanderp.opencfmoto.aa.AaSelfMode.canAttemptHur(this) &&
             WifiGate.isWifiEnabled(this)
@@ -1110,8 +1142,12 @@ class MainActivity : AppCompatActivity() {
         statsHandler.post(husTicker)
         statsHandler.removeCallbacks(pkeTicker)
         statsHandler.post(pkeTicker)
+        resumedNow = true
+        LogBus.log("[UI] resumed")
+        PkeBattery.onEngineChanged = { runOnUiThread { renderStatus(ConnectionState.phase, ConnectionState.detail); renderPkeCard() } }
+        maybeStartLive()
         // Engine state straight away from the last reading (if fresh), not after the next read.
-        if (engineRunning == null) PkeBattery.last(this)?.takeIf { System.currentTimeMillis() - it.atMs <= 3 * 60_000L }?.volts?.let { updateEngine(it) }
+        if (PkeBattery.engineRunning == null) PkeBattery.last(this)?.takeIf { System.currentTimeMillis() - it.voltsAtMs <= 3 * 60_000L }?.volts?.let { PkeBattery.noteVolts(it) }
         renderStatus(ConnectionState.phase, ConnectionState.detail)
         if (WifiGate.isWifiEnabled(this)) WifiGate.cancelNotification(this)
         // Retry auto-connect on resume: after finishing first-run setup, or once the bike's Wi-Fi
@@ -1167,6 +1203,7 @@ class MainActivity : AppCompatActivity() {
             log("→ widget tap: resuming the parked session")
             connectStartedAt = now
             AndroidAutoService.requestResume()
+            PkeUnlockUi.unlockWithConnect(applicationContext)
             Toast.makeText(this, R.string.widget_connect_starting, Toast.LENGTH_SHORT).show()
             return
         }
@@ -1180,6 +1217,7 @@ class MainActivity : AppCompatActivity() {
         ProjectionHolder.projection = null
         Toast.makeText(this, R.string.widget_connect_starting, Toast.LENGTH_SHORT).show()
         ensureLocationPermission()
+        PkeUnlockUi.unlockWithConnect(applicationContext)
         startAaFlow(saved)
     }
 
@@ -1275,6 +1313,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        HubHooks.stopEverything = null
         DashRemote.setTypeOnPhoneHandler(null)
         LogBus.listener = null
         ConnectionState.listener = null
@@ -1429,6 +1468,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<TextView?>(R.id.stat_clock_label)?.setText(
             when {
                 ClockLab.resyncInProgress() -> R.string.stat_clock_adjusting
+                ClockLab.resyncStuck && ConnectionState.phase == Phase.STREAMING -> R.string.stat_clock_stuck
                 ClockLab.resyncGaveUp && ConnectionState.phase == Phase.STREAMING -> R.string.stat_clock_fix
                 ConnectionState.phase == Phase.STREAMING -> R.string.stat_clock_ok
                 else -> R.string.stat_clock
@@ -1447,8 +1487,9 @@ class MainActivity : AppCompatActivity() {
             }
             com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
                 .setTitle(R.string.clock_fix_title)
-                .setMessage(R.string.clock_fix_body)
+                .setMessage(if (ClockLab.resyncStuck) R.string.clock_stuck_body else R.string.clock_fix_body)
                 .setPositiveButton(R.string.clock_fix_ok) { _, _ ->
+                    log(ClockLab.clockWrongLine("button"))
                     val ok = BikeLink.prober?.requestClockResync() == true
                     log(if (ok) "→ rider: set the dash clock (manual resync)" else "→ rider: set the dash clock — no live link")
                     if (!ok) Toast.makeText(this, R.string.clock_fix_not_connected, Toast.LENGTH_SHORT).show()
@@ -1641,7 +1682,68 @@ class MainActivity : AppCompatActivity() {
         tv.textSize = if (sessionAlive(phase)) 40f else 58f
     }
 
+    // ── 2.6: dashboard card on Home
+
+    private var dashCardKey = ""
+
+    /**
+     * The Home dashboard card: preview of the chosen style (drawn offline with sample data, so it works with
+     * the bike off), a button to show / hide it on the dash, and one to pick the style. Disconnected, the
+     * button turns "Open in the dashboard when connecting" on/off instead.
+     */
+    /** Called by the style sheet when it closes (also after a rotation: the sheet looks the live Activity up itself). */
+    fun refreshDashCard() = renderDashCard(redrawPreview = true)
+
+    private fun renderDashCard(redrawPreview: Boolean = false) {
+        val card = findViewById<View?>(R.id.dash_card) ?: return
+        val connected = AaVideoBridge.pipeline != null && ConnectionState.phase == Phase.STREAMING
+        val design = DashboardMode.design(this)
+        val key = "${design.id}|${DashboardMode.isLight(this)}|${DashboardMode.accent(this)}|${DashboardMode.visibleFields(this).sorted()}|${DashboardMode.cardOrder(this)}|${DashPhone.adapterConfigured(this)}|${DashboardMode.background(this).key()}|${DashboardMode.packKey(this)}"
+        val img = findViewById<ImageView>(R.id.dash_card_preview)
+        if (redrawPreview && key != dashCardKey) {
+            dashCardKey = key
+            val app = applicationContext
+            Thread({
+                val bmp = try { DashboardMode.preview(app, design, 480, 250) } catch (_: Exception) { null }
+                runOnUiThread { if (bmp != null && dashCardKey == key) img.setImageBitmap(bmp) }
+            }, "dash-card-preview").start()
+        }
+        val on = DashboardMode.wanted && connected
+        val designName = DashboardMode.activePack(this)?.let { DashPackUi.name(this, it) } ?: getString(when (design) {
+            DashboardMode.Design.SPORT -> R.string.dash_design_sport
+            DashboardMode.Design.RACING -> R.string.dash_design_racing
+            DashboardMode.Design.TOURING -> R.string.dash_design_touring
+            DashboardMode.Design.CLEAN -> R.string.dash_design_clean
+            DashboardMode.Design.PIT -> R.string.dash_design_pit
+            DashboardMode.Design.CLASSIC -> R.string.dash_design_classic
+            DashboardMode.Design.FOCUS -> R.string.dash_design_focus
+            DashboardMode.Design.LED -> R.string.dash_design_led
+            DashboardMode.Design.ANALOG -> R.string.dash_design_analog
+            DashboardMode.Design.VFD -> R.string.dash_design_vfd
+            DashboardMode.Design.MINIMAL -> R.string.dash_design_minimal
+            DashboardMode.Design.COCKPIT -> R.string.dash_design_cockpit
+            DashboardMode.Design.WINDOW -> R.string.dash_design_window
+        })
+        findViewById<TextView>(R.id.dash_card_sub).text = when {
+            on -> getString(R.string.home_dash_sub_on, designName)
+            connected -> getString(R.string.home_dash_sub_ready, designName)
+            else -> getString(R.string.home_dash_sub_off, designName)
+        }
+        findViewById<TextView>(R.id.dash_card_style_name).text = designName
+        // One entry point: the dashboard settings (style, show / hide on the dash, open at connect).
+        val open = View.OnClickListener {
+            startActivity(
+                Intent(this, ControlsActivity::class.java)
+                    .putExtra(SettingsSection.EXTRA, SettingsSection.DASHBOARD.key),
+            )
+        }
+        findViewById<View>(R.id.dash_card_options).setOnClickListener(open)
+        img.setOnClickListener(open)
+        card.visibility = View.VISIBLE
+    }
+
     private fun renderHomeMode(phase: Phase) {
+        renderDashCard()
         val live = sessionAlive(phase)
         findViewById<View?>(R.id.live_section)?.visibility = if (live) View.VISIBLE else View.GONE
         findViewById<View?>(R.id.hero_card)?.let { hero ->
@@ -1659,7 +1761,12 @@ class MainActivity : AppCompatActivity() {
      * Manel (14 oct): while connected, "Ruta en directo" belongs among the big riding tiles and
      * "Controles" can drop into the grid. Swap the two views (and their layout params) in place.
      */
+    private val TILE_SWAP = false
+
     private fun placeLiveShare(big: Boolean) {
+        // 2.6 menus: the small tiles are hidden (Live route lives in the Trips tab) and "Mando" stays in the big row,
+        // so the swap between the two tiles no longer applies.
+        if (!TILE_SWAP) return
         val liveTile = findViewById<android.widget.LinearLayout?>(R.id.btn_live) ?: return
         val controls = findViewById<android.widget.LinearLayout?>(R.id.btn_controls) ?: return
         val liveIsBig = liveTile.parent === (findViewById<View>(R.id.btn_park_photo)?.parent)
@@ -1709,36 +1816,14 @@ class MainActivity : AppCompatActivity() {
     // starts). The charging system lifts the battery above ~13.2 V; once the engine stops it falls back
     // below ~12.8 V. Two readings in a row, hysteresis in between. Thresholds are a first guess: every
     // transition is logged with its voltage ([PKE] engine ON/OFF) so they can be tuned from real rides.
-    private var engineRunning: Boolean? = null
-    private var engineHi = 0
-    private var engineLo = 0
-
-    private fun updateEngine(v: Float) {
-        if (v >= ENGINE_ON_V) { engineHi++; engineLo = 0 }
-        else if (v <= ENGINE_OFF_V) { engineLo++; engineHi = 0 }
-        else { engineHi = 0; engineLo = 0 }
-        val before = engineRunning
-        // Manel (22 Oct): the voltage showed the start at once but "motor en marcha" lagged a read (15 s).
-        // A charging voltage can't come from a parked bike: one reading turns it ON. Going OFF still
-        // takes two in a row (a load dip mustn't flicker it) — one is enough while it's still unknown.
-        if (engineHi >= 1) engineRunning = true
-        if (engineLo >= 2 || (engineLo >= 1 && engineRunning == null)) engineRunning = false
-        if (engineRunning != before) {
-            LogBus.log("[PKE] engine ${if (engineRunning == true) "ON" else "OFF"} at ${"%.1f".format(v)} V")
-            renderStatus(ConnectionState.phase, ConnectionState.detail)
-        }
-    }
-
-    /** True / false once known from a reading under 3 min old, else null. */
-    private fun engineState(): Boolean? {
-        val r = PkeBattery.last(this) ?: return null
-        return if (System.currentTimeMillis() - r.atMs <= 3 * 60_000L) engineRunning else null
-    }
+    /** True / false once known from a voltage read under 3 min ago, else null. State lives in [PkeBattery]. */
+    private fun engineState(): Boolean? = PkeBattery.engineState(this)
 
     private fun pkeRefresh() {
         if (PkeBattery.code(this).length < 8) { renderPkeCard(); return }
         // Don't compete with the connect flow for the radio.
-        if (pkeBusy || ConnectionState.phase.busy) { renderPkeCard(); return }
+        // B4: no keyless-box reads while bike camera clips download.
+        if (pkeBusy || liveOn || PkeUnlock.holdingBox || ConnectionState.phase.busy || DashcamImport.busy()) { renderPkeCard(); return }
         pkeBusy = true
         val app = applicationContext
         Thread({
@@ -1746,13 +1831,145 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 pkeBusy = false
                 if (res?.reading != null) pkeFails = 0 else pkeFails++
-                res?.reading?.volts?.let { updateEngine(it) }
                 renderPkeCard()
             }
         }, "pke-card").start()
     }
 
+
+    // ── v2.4: live voltage while projecting. One BLE link kept open, 008 every 5 s and 001,7 every 30 s (A6;
+    // with a fresh OBD voltage the link isn't kept at all, see PkeLivePolicy)
+    // (read only, same two queries). Runs only while the app is in front AND streaming/mirroring; if
+    // the box won't keep the link (3 sessions without a single answer) it gives up for 5 min and the
+    // normal 15 s reads carry on. Every minute it logs reads / average latency / drops so we learn what
+    // the box and the Bluetooth–Wi‑Fi coexistence really do.
+    @Volatile private var liveOn = false
+    @Volatile private var obdVoltMode = false
+    @Volatile private var lastLockReadAt = 0L
+    @Volatile private var resumedNow = false
+    private var liveGaveUpAt = 0L
+
+    private fun liveShouldRun() = resumedNow && !DashcamImport.busy() &&
+        ConnectionState.phase.let { it == Phase.STREAMING || it == Phase.MIRRORING }
+
+    private fun maybeStartLive() {
+        if (liveOn || PkeUnlock.holdingBox || !liveShouldRun() || PkeBattery.code(this).length < 8) return
+        if (liveGaveUpAt != 0L && android.os.SystemClock.elapsedRealtime() - liveGaveUpAt < 5 * 60_000L) return
+        liveOn = true
+        val app = applicationContext
+        Thread({
+            var emptySessions = 0
+            try {
+                // Let a read in flight (15 s ticker) finish first: the box takes one client at a time.
+                var w = 0
+                while (pkeBusy && w++ < 40) Thread.sleep(500)
+                while (liveShouldRun()) {
+                    // A command (menu, card or widget) holds the box: wait it out, don't fight it for the link.
+                    while (liveShouldRun() && PkeUnlock.holdingBox) Thread.sleep(500)
+                    if (!liveShouldRun()) break
+                    // A6: the OBD already gives the voltage — don't hold the box's link for it. Only the lock
+                    // state is read, on a short link, at most every 30 s (and by PkeUnlock after every command).
+                    if (PkeLivePolicy.useObdVolt(ObdLive.freshVolt())) {
+                        if (!obdVoltMode) { obdVoltMode = true; LogBus.log("[PKE] live: voltage from the OBD — box link only for the lock state every ${PkeLivePolicy.LOCK_EVERY_MS / 1000} s") }
+                        val now0 = android.os.SystemClock.elapsedRealtime()
+                        if (PkeLivePolicy.lockDue(now0 - lastLockReadAt) && !PkeUnlock.holdingBox) {
+                            lastLockReadAt = now0
+                            PkeBattery.openLive(app)?.let { l -> try { l.locked() } finally { l.close() } }
+                        }
+                        runOnUiThread { renderPkeCard() }
+                        PkeBattery.livePause(1_000L) { PkeUnlock.holdingBox }
+                        continue
+                    }
+                    if (obdVoltMode) { obdVoltMode = false; LogBus.log("[PKE] live: no OBD voltage — reading it from the box every ${PkeLivePolicy.VOLT_EVERY_MS / 1000} s") }
+                    val live = PkeBattery.openLive(app)
+                    if (live == null) {
+                        if (++emptySessions >= 3) break
+                        Thread.sleep(6_000); continue
+                    }
+                    var n = 0; var miss = 0; var tick = 0
+                    var sumMs = 0L; var maxMs = 0L
+                    var statAt = android.os.SystemClock.elapsedRealtime()
+                    val t0 = statAt
+                    while (liveShouldRun() && !PkeUnlock.holdingBox && live.alive && miss < 3 &&
+                        !PkeLivePolicy.useObdVolt(ObdLive.freshVolt())) {
+                        val t = android.os.SystemClock.elapsedRealtime()
+                        val v = live.volts()
+                        val took = android.os.SystemClock.elapsedRealtime() - t
+                        if (v != null) {
+                            miss = 0; n++; sumMs += took; if (took > maxMs) maxMs = took
+                            runOnUiThread { pkeFails = 0; renderPkeCard() }
+                        } else miss++
+                        tick++
+                        if (PkeLivePolicy.lockDue(android.os.SystemClock.elapsedRealtime() - lastLockReadAt) && live.alive && !PkeUnlock.holdingBox) {
+                            lastLockReadAt = android.os.SystemClock.elapsedRealtime()
+                            val before = PkeBattery.last(app)?.locked
+                            val l = live.locked()
+                            if (l != null && l != before) runOnUiThread { renderPkeCard() }
+                        }
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (now - statAt >= 60_000L) {
+                            statAt = now
+                            LogBus.log("[PKE] live: $n reads in ${(now - t0) / 1000} s, avg ${if (n > 0) sumMs / n else 0} ms, max $maxMs ms, misses $miss")
+                        }
+                        val rest = PkeLivePolicy.VOLT_EVERY_MS - (android.os.SystemClock.elapsedRealtime() - t)
+                        PkeBattery.livePause(rest) { PkeUnlock.holdingBox }
+                    }
+                    val handedOver = PkeUnlock.holdingBox && live.alive
+                    live.close()
+                    LogBus.log("[PKE] live: link closed after $n reads in ${(android.os.SystemClock.elapsedRealtime() - t0) / 1000} s" +
+                        (if (handedOver) " (handed the box to an action)" else if (!live.alive) " (the box dropped it)" else if (miss >= 3) " (3 unanswered queries)" else ""))
+                    if (handedOver) continue
+                    if (n == 0) { if (++emptySessions >= 3) break } else emptySessions = 0
+                    if (liveShouldRun()) Thread.sleep(3_000)
+                }
+                if (emptySessions >= 3) {
+                    liveGaveUpAt = android.os.SystemClock.elapsedRealtime()
+                    LogBus.log("[PKE] live mode not possible with this box/link — back to 15 s reads for 5 min")
+                }
+            } catch (_: InterruptedException) {
+            } catch (e: Exception) { LogBus.log("[PKE] live error: $e")
+            } finally { liveOn = false }
+        }, "pke-live").start()
+    }
+
+    /** Unlock / lock / seat / fuel-cap buttons: only once the PKE code and a valid McuID are set. */
+    private fun renderPkeActions() {
+        val card = findViewById<View?>(R.id.pke_actions_card) ?: return
+        val ready = PkeBattery.code(this).length >= 8 && PkeUnlock.isValidMcuId(PkeUnlock.mcuId(this))
+        card.visibility = if (ready) View.VISIBLE else View.GONE
+        if (!ready) return
+        val dp = resources.displayMetrics.density
+        fun bind(id: Int, icon: Int, accent: Int, label: Int, action: PkeUnlock.Action) {
+            findViewById<TextView>(id).apply {
+                // Tinted circle + line icon on top, label below — same look as the home tiles and the widget.
+                val circle = (ContextCompat.getDrawable(this@MainActivity, icon)!!.mutate()).apply { setTint(accent) }
+                val size = (34 * dp).toInt()
+                val inset = (8 * dp).toInt()
+                val bubble = android.graphics.drawable.LayerDrawable(arrayOf(
+                    android.graphics.drawable.GradientDrawable().apply {
+                        shape = android.graphics.drawable.GradientDrawable.OVAL
+                        setColor((accent and 0x00FFFFFF) or 0x33000000)
+                    },
+                    circle,
+                )).apply {
+                    setLayerInset(1, inset, inset, inset, inset)
+                    setBounds(0, 0, size, size)
+                }
+                setCompoundDrawables(null, bubble, null, null)
+                compoundDrawablePadding = (4 * dp).toInt()
+                text = getString(label)
+                setOnClickListener { PkeUnlockUi.quick(this@MainActivity, action) { pkeRefresh() } }
+            }
+        }
+        bind(R.id.pke_act_unlock, R.drawable.ic_line_unlock, 0xFF5FD07A.toInt(), R.string.pke_short_unlock, PkeUnlock.Action.UNLOCK)
+        bind(R.id.pke_act_lock, R.drawable.ic_line_lock, 0xFF5B8DEF.toInt(), R.string.pke_short_lock, PkeUnlock.Action.LOCK)
+        bind(R.id.pke_act_seat, R.drawable.ic_line_seat, 0xFF4FB6A6.toInt(), R.string.pke_short_seat, PkeUnlock.Action.CUSHION)
+        bind(R.id.pke_act_fuel, R.drawable.ic_line_fuel, 0xFFE5774E.toInt(), R.string.pke_short_fuel, PkeUnlock.Action.OILBOX)
+    }
+
     private fun renderPkeCard() {
+        renderPkeActions()
+        try { ControlWidget.onReading(applicationContext) } catch (_: Exception) {}
         val card = findViewById<View?>(R.id.pke_card) ?: return
         val r = if (PkeBattery.code(this).length >= 8) PkeBattery.last(this) else null
         val now = System.currentTimeMillis()
@@ -1762,7 +1979,8 @@ class MainActivity : AppCompatActivity() {
         }
         card.visibility = View.VISIBLE
         val running = engineState() == true
-        val v = r.volts
+        // A6: a fresh OBD voltage wins (the box's live link isn't opened for it then).
+        val v = ObdLive.freshVolt()?.toFloat() ?: r.volts
         val volts = findViewById<TextView>(R.id.pke_volts)
         volts.text = if (v != null) String.format(java.util.Locale.getDefault(), "%.1f", v) else "--"
         // Manel (22 Oct): orange < 11.5 V parked / < 12.1 V running; red < 11.2 V parked / < 11.8 V running.
@@ -1916,6 +2134,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderStatus(phase: Phase, detail: String) {
+        maybeStartLive()
         statusView.text = getString(phase.labelRes) +
             (if (ClockLab.resyncInProgress() && phase != Phase.STOPPED && phase != Phase.IDLE)
                 " · " + getString(R.string.clock_resyncing) else "") +
@@ -1924,7 +2143,7 @@ class MainActivity : AppCompatActivity() {
         bikeView.text = if (detail.isNotBlank()) detail else bikeLabelText()
         if (phase == Phase.ERROR && detail.isNotBlank() && !isHusConnectNoise(detail)) {
             try {
-                AnonymousTelemetry.reportError(this, detail)
+                AnonymousTelemetry.reportError(this, detail, oncePerDay = true)
             } catch (_: Exception) {
             }
         }
@@ -1941,7 +2160,7 @@ class MainActivity : AppCompatActivity() {
 
         // The bike's link ports are held by the official CFMoto app — offer to close it (see
         // EasyConnProber's bind-conflict path). Show once per error so we don't nag on every redraw.
-        if (phase == Phase.ERROR && detail.contains("CFMoto app", ignoreCase = true)) {
+        if (phase == Phase.ERROR && RivalClient.portsHeld) {
             if (!rivalPromptShown) { rivalPromptShown = true; promptCloseRival() }
         } else {
             rivalPromptShown = false
@@ -2037,30 +2256,31 @@ class MainActivity : AppCompatActivity() {
      * App-info screen (guaranteed Force stop), then reconnect.
      */
     private fun promptCloseRival() {
-        val installed = RivalClient.isInstalled(this)
-        com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+        val appName = RivalClient.firstLabel(this)
+        val builder = com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
             .setTitle(R.string.main_rival_title)
-            .setMessage(
-                "The official CFMoto/EasyConnect app is running and holding the bike's link ports, so " +
-                    "the dash stays blank. Close it, then reconnect.\n\n" +
-                    "\"Close & retry\" tries to stop it for you; if the dash is still blank, use " +
-                    "\"App settings\" and tap Force stop."
-            )
-            .setPositiveButton("Close & retry") { _, _ ->
-                val killed = RivalClient.closeBestEffort(this)
-                log(if (killed) "→ asked Android to close the official CFMoto app; retrying…"
-                    else "→ couldn't auto-close the official CFMoto app — open its settings to Force stop.")
-                connectBtn.postDelayed({ reconnectSavedBike() }, 1500)
-            }
-            .setNeutralButton("App settings") { _, _ ->
-                if (!RivalClient.openAppInfo(this)) {
-                    Toast.makeText(this, R.string.main_settings_failed, Toast.LENGTH_SHORT).show()
-                }
-            }
-            .setNegativeButton("Dismiss", null)
+            .setNegativeButton(R.string.crash_dialog_dismiss, null)
             .setCancelable(true)
-            .apply { if (!installed) setMessage("Something is holding the bike's link ports (10920-10922). Close any other CFMoto/EasyConnect app and reconnect.") }
-            .show()
+        if (appName != null) {
+            // An official bike app (Zontes, CFMoto, Carbit Ride) is installed: offer to close it, or its App-info page.
+            builder.setMessage(getString(R.string.main_rival_msg_installed, appName))
+                .setPositiveButton(R.string.main_rival_close_retry) { _, _ ->
+                    val killed = RivalClient.closeBestEffort(this)
+                    log(if (killed) "→ asked Android to close the official bike app ($appName); retrying…"
+                        else "→ couldn't auto-close the official bike app ($appName) — open its settings to Force stop.")
+                    connectBtn.postDelayed({ reconnectSavedBike() }, 1500)
+                }
+                .setNeutralButton(R.string.setup_app_settings) { _, _ ->
+                    if (!RivalClient.openAppInfo(this)) {
+                        Toast.makeText(this, R.string.main_settings_failed, Toast.LENGTH_SHORT).show()
+                    }
+                }
+        } else {
+            // None of the known apps is installed: say what to look for, and just offer to retry.
+            builder.setMessage(R.string.main_rival_msg_unknown)
+                .setPositiveButton(R.string.ux_retry) { _, _ -> reconnectSavedBike() }
+        }
+        builder.show()
     }
 
     /**
@@ -2119,6 +2339,10 @@ class MainActivity : AppCompatActivity() {
      * Uses applicationContext + the process-global prober (not this activity) so the hand-off
      * completes even if the activity is destroyed/recreated after it was armed.
      */
+    /** T350X-style dashes: switch from the SoftAP request to Wi‑Fi Direct once per connect. */
+    private val p2pFallbackDone = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var p2pFallback: (String) -> Unit = {}
+
     private fun joinWifi(qr: QrData, gateOnAaSteady: Boolean) {
         if (!WifiGate.ensureEnabledOrPrompt(this)) return
         ConnectionState.set(Phase.JOINING_WIFI)
@@ -2166,7 +2390,8 @@ class MainActivity : AppCompatActivity() {
             // (Voge-5G / ZT5G…). Prefer SoftAP immediately, MAC or not: the Zontes T350X (QR
             // action=8 + ssid ZT5G… + pwd + mac, 20 Oct 2026) never formed a P2P group, then joined
             // its SoftAP in 3 s.
-            if (!isDirect && qr.pwd.isNotEmpty()) {
+            // Once Wi‑Fi Direct has worked for this dash, go straight there next time.
+            if (!isDirect && qr.pwd.isNotEmpty() && remembered != "P2P") {
                 log(
                     "→ QR says P2P-only; SSID '${qr.ssid}' is not DIRECT-* and has a password — " +
                         "joining SoftAP first (skip Wi‑Fi Direct)",
@@ -2188,11 +2413,41 @@ class MainActivity : AppCompatActivity() {
         val p2pGroupAsAp = qr.supportsP2p && !qr.supportsAp && qr.pwd.isNotEmpty() &&
             !qr.ssid.startsWith("DIRECT-", ignoreCase = true)
         if (p2pGroupAsAp) P2pWarmUp.start(applicationContext, qr, LogBus::log)
+        // Zontes T350X on a Samsung A56 / Android 16 (Inky, 21 Oct 2026): the dash was in the scan cache at
+        // -40 dBm yet the "hidden SSID" request never matched it (picker: "no device found"), 90 s at a
+        // time. When the scan cache has it, ask for that exact access point as a normal visible network.
+        @Suppress("DEPRECATION")
+        val knownAp = if (p2pGroupAsAp) {
+            P2pWarmUp.matchingScanResults(applicationContext, qr.ssid, null).firstOrNull()?.BSSID
+        } else null
+        if (p2pGroupAsAp) {
+            LogBus.log(
+                if (knownAp != null) "→ T350X-style dash: '${qr.ssid}' is in the scan cache — asking for that exact access point ($knownAp)"
+                else "→ T350X-style dash: '${qr.ssid}' not in the scan cache yet — probing by name",
+            )
+            // If the SoftAP request has not produced a network after 30 s, try Wi‑Fi Direct by the QR address.
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                if (BikeWifi.isActive && BikeWifi.currentNetwork == null && !BikeWifiP2p.isConnected) {
+                    p2pFallback("SoftAP request produced no network in 30 s")
+                }
+            }, 30_000L)
+        }
+        p2pFallbackDone.set(false)
+        p2pFallback = { why ->
+            if (p2pFallbackDone.compareAndSet(false, true)) {
+                LogBus.log("→ $why — trying Wi‑Fi Direct by the QR address")
+                BikeWifi.leave(applicationContext, LogBus::log)
+                P2pWarmUp.stop("handing over to Wi‑Fi Direct")
+                joinWifiP2p(qr, gateOnAaSteady)
+            }
+        }
         BikeWifi.reuseOrJoin(
             context = applicationContext,
             ssid = qr.ssid,
             psk = qr.pwd,
-            hidden = p2pGroupAsAp,
+            hidden = p2pGroupAsAp && knownAp == null,
+            bssid = knownAp,
+            onFirstJoinFailed = if (p2pGroupAsAp) ({ p2pFallback("the phone refused the dash's access point") }) else null,
             onAvailable = { network ->
                 WifiGate.cancelNotification(applicationContext)
                 P2pWarmUp.stop("bike Wi‑Fi joined")
@@ -2323,6 +2578,8 @@ class MainActivity : AppCompatActivity() {
                     )
                     runOnUiThread {
                         ConnectionState.set(Phase.ERROR, getString(R.string.main_phone_hotspot_no_iface))
+                        // The scan runs ~45 s; the screen may be gone by now (2.3 crash: BadTokenException).
+                        if (isFinishing || isDestroyed) return@runOnUiThread
                         com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
                             .setTitle(R.string.main_phone_hotspot_dialog_title)
                             .setMessage(R.string.main_phone_hotspot_no_iface)
@@ -2423,6 +2680,18 @@ class MainActivity : AppCompatActivity() {
                 WifiGate.cancelNotification(applicationContext)
                 // P2P actually formed a group for this bike → remember it (some DIRECT-* bikes need P2P).
                 BikeMemory.setWinningTransport(applicationContext, qr.ssid, "P2P")
+                // v2.4 test · Zontes 350E (QR action=8, phone is a client of the dash's group): look for the dash's
+                // EasyConn endpoint the way the official app does, from now on — not after Android Auto's video.
+                if (qr.action == 8 && BikeWifiP2p.clientOfGroup) {
+                    (BikeLink.prober ?: prober).clearOffered()
+                    P2pClientDiscovery.start(
+                        context = applicationContext,
+                        bindIp = bindIp,
+                        goIp = gatewayIp,
+                        qrIp = qr.ip,
+                        onEndpoint = { ep -> (BikeLink.prober ?: prober).offerEndpoint(ep) },
+                    )
+                }
                 if (gateOnAaSteady) {
                     LogBus.log("→ P2P bound (waiting for AA video); bike=${gatewayIp.hostAddress}")
                     BikeLink.markP2pReady(bindIp, gatewayIp)
@@ -2658,17 +2927,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopEverything() {
+        DashboardMode.reset()
         log("→ stopping everything (Android Auto + bike)")
         try { AaVideoBridge.onSteadyVideo = null } catch (_: Exception) {}
         try { AndroidAutoService.stop(this) } catch (e: Exception) { log("AA stop: $e") }
         try { if (::prober.isInitialized) prober.stop() } catch (e: Exception) { log("prober stop: $e") }
-        try { bleWakeUp?.stop() } catch (_: Exception) {}
-        bleWakeUp = null
+        try { bleWakeUp?.stop() } catch (e: Exception) { LogBus.log("[BLE] wake-up stop failed: $e") } finally { bleWakeUp = null }
         ProjectionHolder.projection?.let { try { it.stop() } catch (_: Exception) {} }
         ProjectionHolder.projection = null
         try { GpxSession.clear() } catch (_: Exception) {}
         try { ProjectionService.stop(this) } catch (e: Exception) { log("projection stop: $e") }
-        try { DashClockBle.stop() } catch (_: Exception) {}
+        // Mirror locked the screen to the dash's shape (MirrorOrientationLock): give the phone its rotation back.
+        MirrorOrientationLock.clear(this)
+        try { DashClockBle.stop() } catch (e: Exception) { LogBus.log("[BLE] dash clock stop failed: $e") }
         try { BikeWifi.releaseSession(this, ::log) } catch (e: Exception) { log("wifi leave: $e") }
         ConnectionState.set(Phase.STOPPED, "")
         offerAaClearIfStuck()
@@ -2764,6 +3035,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun shareLog() {
+        // Building the file reads up to ~8 MB of disk log: off the main thread, then share on it.
+        Thread({ shareLogInBackground() }, "share-log").start()
+    }
+
+    private fun shareLogInBackground() {
+        val notes = ArrayList<String>()
         try {
             CrashGuard.persistSession(this)
             val dir = File(cacheDir, "logs").apply { mkdirs() }
@@ -2779,15 +3056,12 @@ class MainActivity : AppCompatActivity() {
                 if (crash.exists() && crash.length() > 0L) {
                     w.write("\n\n===== CRASH REPORT (${crash.name}) =====\n")
                     w.write(crash.readText())
-                    log("including crash report: ${crash.name} (${crash.length()} bytes)")
+                    notes += "including crash report: ${crash.name} (${crash.length()} bytes)"
                 }
-                // Previous sessions (rides whose process was killed afterwards), newest first,
-                // only their tail: the end of a session is where it went wrong.
-                CrashGuard.historyDir(this).listFiles()?.sortedByDescending { it.name }?.take(2)?.forEach { h ->
-                    val text = h.readText()
-                    w.write("\n\n===== EARLIER SESSION (${h.name}) =====\n")
-                    w.write(if (text.length > 80_000) "…\n" + text.takeLast(80_000) else text)
-                }
+                // Disk log (today + previous day, full): survives kills and app updates. Total cap ~8 MB;
+                // the in-memory part and crash report count against it, the oldest disk data is dropped first.
+                val used = LogBus.snapshot().length.toLong() + (if (crash.exists()) crash.length() else 0L)
+                DiskLog.writeShare(w, LogStoreLogic.SHARE_CAP_BYTES - used)
             }
             val uris = ArrayList<Uri>()
             uris.add(FileProvider.getUriForFile(this, "$packageName.fileprovider", file))
@@ -2797,7 +3071,7 @@ class MainActivity : AppCompatActivity() {
             val dumps = videoDir.listFiles { f -> f.name.endsWith(".h264") }?.sortedBy { it.name } ?: emptyList()
             for (d in dumps) {
                 uris.add(FileProvider.getUriForFile(this, "$packageName.fileprovider", d))
-                log("attaching video dump: ${d.name} (${d.length()} bytes)")
+                notes += "attaching video dump: ${d.name} (${d.length()} bytes)"
             }
 
             val send = Intent(if (uris.size > 1) Intent.ACTION_SEND_MULTIPLE else Intent.ACTION_SEND).apply {
@@ -2812,10 +3086,16 @@ class MainActivity : AppCompatActivity() {
                 }
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            startActivity(Intent.createChooser(send, "Share log").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-            log("log saved: ${file.absolutePath} (${file.length()} bytes)")
+            notes += "log saved: ${file.absolutePath} (${file.length()} bytes)"
+            runOnUiThread {
+                notes.forEach { log(it) }
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                try {
+                    startActivity(Intent.createChooser(send, "Share log").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                } catch (e: Exception) { log("share failed: $e") }
+            }
         } catch (e: Exception) {
-            log("share failed: $e")
+            runOnUiThread { notes.forEach { log(it) }; log("share failed: $e") }
         }
     }
 
@@ -3014,8 +3294,6 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_START_MIRROR = "start_mirror"
         const val EXTRA_BT_TRIGGER = "bt_trigger"
         const val EXTRA_WIDGET_CONNECT = "widget_connect"
-        private const val ENGINE_ON_V = 13.2f
-        private const val ENGINE_OFF_V = 12.8f
         private const val CANCEL_LOCK_MS = 3_000L
         @Volatile private var connectStartedAt = 0L
         /** From "Fit to dash": restart Android Auto so a new panel shape takes effect. */

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Part of RideScreen AA (fork of OpenCfMoto). Free software under the GNU AGPL v3 or later.
+// Part of ZTDash (fork of OpenCfMoto). Free software under the GNU AGPL v3 or later.
 package dev.zanderp.opencfmoto
 
 import android.Manifest
@@ -21,7 +21,7 @@ import org.json.JSONObject
 import java.util.concurrent.Executors
 
 /**
- * "Share my ride live": a temporary link (RideScreen AA's own Cloudflare Worker, telemetry/src/live.js)
+ * "Share my ride live": a temporary link (ZTDash's own Cloudflare Worker, telemetry/src/live.js)
  * that shows where you are on a map. Off until you start it; it stops by itself a few minutes after
  * the ride ends, when you stop it, or after 12 h. Positions are deleted a day after it ends.
  */
@@ -171,21 +171,18 @@ object LiveShare {
             PackageManager.PERMISSION_GRANTED
         ) return
         val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
-        try {
-            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 5_000L, 10f, gps, Looper.getMainLooper())
-            listening = true
-        } catch (_: Exception) {
-        }
+        listening = LocationHub.subscribe(
+            ctx, this,
+            listOf(LocationFanout.Spec(LocationManager.GPS_PROVIDER, 5_000L, 10f)),
+            gps, Looper.getMainLooper(),
+        )
     }
 
     private fun stopGps() {
-        val ctx = appCtx ?: return
+        if (appCtx == null) return
         if (!listening) return
         listening = false
-        try {
-            (ctx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager)?.removeUpdates(gps)
-        } catch (_: Exception) {
-        }
+        LocationHub.unsubscribe(this)
     }
 
     private class HttpGone : Exception()

@@ -43,10 +43,15 @@ class TripRecorder(private val appContext: Context) : LocationListener {
     private val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
 
     private val points = ArrayList<TrackPoint>()
+    private val obdSamples = ArrayList<ObdTripSample>()
+    private val obdLock = Any()
+    private val motionSamples = ArrayList<MotionTripSample>()
+    private var hrBeat = 0
+    private var motionTicker: java.util.concurrent.ScheduledFuture<*>? = null
     private var distanceMeters = 0.0
     private var movingTimeMs = 0L
     private var maxSpeedMs = 0f
-    private var startTime = 0L
+    @Volatile private var startTime = 0L
     private var lastFix: Location? = null
     private var lastFixAt = 0L
     private var lastMovingAt = 0L
@@ -66,12 +71,17 @@ class TripRecorder(private val appContext: Context) : LocationListener {
         if (!hasPermission() || lm == null || !gpsAvailable()) return false
         resetLeg()
         recording = true
-        try {
-            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, this)
-        } catch (_: SecurityException) {
+        val ok = LocationHub.subscribe(
+            appContext, this,
+            listOf(LocationFanout.Spec(LocationManager.GPS_PROVIDER, 1000L, 0f)), this,
+        )
+        if (!ok) {
             recording = false
             return false
         }
+        RideMotion.acquire(appContext, MOTION_OWNER)
+        startMotionTicker()
+        WearBridge.sendToWatches(appContext, WearBridge.PATH_HR, "on")   // the watch keeps measuring the pulse while we record
         emit()
         return true
     }
@@ -79,9 +89,11 @@ class TripRecorder(private val appContext: Context) : LocationListener {
     /** Stop recording and save the current leg if it's meaningful. */
     fun stopAndSave() {
         if (!recording) return
-        try { lm?.removeUpdates(this) } catch (_: Exception) {}
+        LocationHub.unsubscribe(this)
         recording = false
+        stopMotion()
         finalizeLeg(save = true)
+        RideMotion.clearCalibration(appContext)
         curSpeedKmh = 0
         hasFix = false
         emit()
@@ -89,8 +101,10 @@ class TripRecorder(private val appContext: Context) : LocationListener {
 
     /** Stop and throw away the current leg (the HUD "Reset"). */
     fun discard() {
-        try { lm?.removeUpdates(this) } catch (_: Exception) {}
+        LocationHub.unsubscribe(this)
         recording = false
+        stopMotion()
+        RideMotion.clearCalibration(appContext)
         checkpointIo.execute { TripStore.clearCheckpoint(appContext) }
         resetLeg()
         curSpeedKmh = 0
@@ -107,6 +121,49 @@ class TripRecorder(private val appContext: Context) : LocationListener {
         hasFix = hasFix,
         accuracyM = lastAccuracy,
     )
+
+    /** Called from the OBD reader thread. Its wall-clock timestamp matches GPS points and video clips. */
+    fun recordObdSample(sample: ObdTripSample) {
+        if (!recording || sample.timeMs < startTime) return
+        sample.speedKmh?.let { RideMotion.onSpeed(it, sample.timeMs, fromObd = true) }
+        synchronized(obdLock) {
+            if (!recording || sample.timeMs < startTime) return
+            val previous = obdSamples.lastOrNull()
+            if (previous == null || sample.timeMs - previous.timeMs >= 250L) obdSamples.add(sample)
+        }
+    }
+
+    private fun obdSnapshot(): List<ObdTripSample> = synchronized(obdLock) { obdSamples.toList() }
+
+    private fun motionSnapshot(): List<MotionTripSample> = synchronized(obdLock) { motionSamples.toList() }
+
+    /** Every 250 ms: lean, G and heart rate from [RideMotion], only when there is something to store (max 4 Hz). */
+    private fun startMotionTicker() {
+        motionTicker?.cancel(false)
+        motionTicker = motionExec.scheduleWithFixedDelay({
+            try {
+                if (!recording) return@scheduleWithFixedDelay
+                if (++hrBeat % HR_KEEPALIVE_TICKS == 0) WearBridge.sendToWatches(appContext, WearBridge.PATH_HR, "on")
+                val m = RideMotion.latest() ?: return@scheduleWithFixedDelay
+                val s = MotionTripSample(
+                    m.atMs, m.leanDeg?.let { Math.round(it * 10) / 10.0 },
+                    m.gLat?.let { Math.round(it * 100) / 100.0 }, m.gLon?.let { Math.round(it * 100) / 100.0 }, m.bpm,
+                )
+                synchronized(obdLock) {
+                    if (m.atMs < startTime) return@scheduleWithFixedDelay
+                    val prev = motionSamples.lastOrNull()
+                    if (prev == null || s.timeMs - prev.timeMs >= 240L) motionSamples.add(s)
+                }
+            } catch (_: Throwable) {}
+        }, 250L, 250L, java.util.concurrent.TimeUnit.MILLISECONDS)
+    }
+
+    private fun stopMotion() {
+        motionTicker?.cancel(false)
+        motionTicker = null
+        RideMotion.release(MOTION_OWNER)
+        WearBridge.sendToWatches(appContext, WearBridge.PATH_HR, "off")
+    }
 
     override fun onLocationChanged(location: Location) {
         if (!recording) { if (plausible(location)) lastSeen = location; return }
@@ -128,6 +185,7 @@ class TripRecorder(private val appContext: Context) : LocationListener {
 
         var speedMs = if (location.hasSpeed()) location.speed
             else if (dtMs in 1..5000) d / (dtMs / 1000f) else 0f
+        RideMotion.onSpeed(speedMs * 3.6, System.currentTimeMillis())
 
         val moving = speedMs >= MIN_MOVING_MS
         var bridged = false
@@ -173,6 +231,8 @@ class TripRecorder(private val appContext: Context) : LocationListener {
             id = startTime.toString(), start = startTime, end = System.currentTimeMillis(),
             distanceMeters = distanceMeters, movingTimeMs = movingTimeMs, maxSpeedMs = maxSpeedMs,
             points = ArrayList(points),
+            obdSamples = obdSnapshot(),
+            motionSamples = motionSnapshot(),
         )
         checkpointIo.execute { TripStore.writeCheckpoint(appContext, trip) }
     }
@@ -185,6 +245,7 @@ class TripRecorder(private val appContext: Context) : LocationListener {
     private fun resetLeg() {
         lastCheckpointAt = 0L
         points.clear()
+        synchronized(obdLock) { obdSamples.clear(); motionSamples.clear() }
         distanceMeters = 0.0
         movingTimeMs = 0L
         maxSpeedMs = 0f
@@ -198,7 +259,11 @@ class TripRecorder(private val appContext: Context) : LocationListener {
         // The leg ends here either way: its checkpoint goes (same executor, so after any pending write).
         checkpointIo.execute { TripStore.clearCheckpoint(appContext) }
         if (!save) return
-        if (distanceMeters < MIN_SAVE_DISTANCE_M || movingTimeMs < MIN_SAVE_TIME_MS || points.size < 2) return
+        val why = TripKeep.discardReason(distanceMeters, movingTimeMs, points.size, MIN_SAVE_DISTANCE_M, MIN_SAVE_TIME_MS)
+        if (why != null) {
+            if (points.isNotEmpty() || distanceMeters > 0) LogBus.log("[trip] leg NOT kept: $why")
+            return
+        }
         val trip = Trip(
             id = startTime.toString(),
             start = startTime,
@@ -207,19 +272,28 @@ class TripRecorder(private val appContext: Context) : LocationListener {
             movingTimeMs = movingTimeMs,
             maxSpeedMs = maxSpeedMs,
             points = ArrayList(points),
+            obdSamples = obdSnapshot(),
+            motionSamples = motionSnapshot(),
         )
         // Writing an hour of track is ~180 KB of JSON: do it off the main thread (points already copied).
         val cb = onTripSaved
         val main = android.os.Handler(android.os.Looper.getMainLooper())
         Thread({
-            TripStore.save(appContext, trip)
-            LogBus.log("[trip] saved ride ${trip.distanceText()} in ${trip.durationText()}")
-            // RideScreen AA v2: name it ("Sants → Zona Franca"), check records, add the km to the bike.
-            try { TripNames.ensure(appContext, listOf(trip)) } catch (_: Exception) {}
-            try { Records.onTripSaved(appContext, trip) } catch (_: Exception) {}
-            try { Trophies.onTripSaved(appContext) } catch (_: Exception) {}
-            try { Maintenance.onTripSaved(appContext, trip) } catch (_: Exception) {}
-            try { ParkingWidget.updateAll(appContext) } catch (_: Exception) {}
+            try {
+                if (TripStore.save(appContext, trip)) {
+                    LogBus.log("[trip] saved ride ${trip.distanceText()} in ${trip.durationText()}")
+                } else {
+                    LogBus.log("[trip] ride NOT saved")
+                }
+                // ZTDash v2: name it ("Sants → Zona Franca"), check records, add the km to the bike.
+                try { TripNames.ensure(appContext, listOf(trip)) } catch (e: Exception) { LogBus.log("[trip] names failed: $e") }
+                try { Records.onTripSaved(appContext, trip) } catch (e: Exception) { LogBus.log("[trip] records failed: $e") }
+                try { Trophies.onTripSaved(appContext) } catch (e: Exception) { LogBus.log("[trip] trophies failed: $e") }
+                try { Maintenance.onTripSaved(appContext, trip) } catch (e: Exception) { LogBus.log("[trip] maintenance failed: $e") }
+                try { ParkingWidget.updateAll(appContext) } catch (e: Exception) { LogBus.log("[trip] parking widget failed: $e") }
+            } catch (e: Throwable) {
+                LogBus.log("[trip] save thread failed: $e")
+            }
             main.post { try { cb?.invoke(trip) } catch (_: Exception) {} }
         }, "trip-save").start()
     }
@@ -230,6 +304,12 @@ class TripRecorder(private val appContext: Context) : LocationListener {
 
     companion object {
         private const val CHECKPOINT_EVERY_MS = 30_000L
+        private const val MOTION_OWNER = "trip-recorder"
+        /** The motion ticker runs every 250 ms: tell the watch every minute that the trip goes on. */
+        private const val HR_KEEPALIVE_TICKS = 240
+        private val motionExec = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "trip-motion").apply { isDaemon = true }
+        }
         private val checkpointIo = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
             Thread(r, "trip-checkpoint").apply { isDaemon = true }
         }
@@ -248,12 +328,15 @@ class TripRecorder(private val appContext: Context) : LocationListener {
                         return@execute
                     }
                     if (TripStore.get(app, t.id) != null) return@execute
-                    TripStore.save(app, t)
+                    if (!TripStore.save(app, t)) {
+                        LogBus.log("[trip] recovered ride NOT saved")
+                        return@execute
+                    }
                     LogBus.log("[trip] RECOVERED ride ${t.distanceText()} in ${t.durationText()} — the app had closed mid-ride")
-                    try { TripNames.ensure(app, listOf(t)) } catch (_: Exception) {}
-                    try { Records.onTripSaved(app, t) } catch (_: Exception) {}
-                    try { Trophies.onTripSaved(app) } catch (_: Exception) {}
-                    try { Maintenance.onTripSaved(app, t) } catch (_: Exception) {}
+                    try { TripNames.ensure(app, listOf(t)) } catch (e: Exception) { LogBus.log("[trip] names failed: $e") }
+                    try { Records.onTripSaved(app, t) } catch (e: Exception) { LogBus.log("[trip] records failed: $e") }
+                    try { Trophies.onTripSaved(app) } catch (e: Exception) { LogBus.log("[trip] trophies failed: $e") }
+                    try { Maintenance.onTripSaved(app, t) } catch (e: Exception) { LogBus.log("[trip] maintenance failed: $e") }
                 } catch (e: Exception) {
                     LogBus.log("[trip] recovery failed: ${e.message}")
                 }

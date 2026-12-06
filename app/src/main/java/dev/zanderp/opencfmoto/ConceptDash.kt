@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Part of ZTDash (fork of RideScreen AA / OpenCfMoto). Free software under the GNU AGPL v3 or later.
+// Part of ZTDash (fork of ZTDash / OpenCfMoto). Free software under the GNU AGPL v3 or later.
 package dev.zanderp.opencfmoto
 
 import android.graphics.BlurMaskFilter

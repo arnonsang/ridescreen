@@ -48,6 +48,8 @@ class TripsListActivity : AppCompatActivity() {
     private var dayStartMs: Long = 0L
     private var allTrips: List<Trip> = emptyList()
     private var didInitialDayPick = false
+    private var mergeSelectionMode = false
+    private val selectedForMerge = linkedSetOf<String>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,6 +68,18 @@ class TripsListActivity : AppCompatActivity() {
 
         findViewById<MaterialButton>(R.id.trips_day_prev).setOnClickListener {
             shiftDay(-1)
+        }
+        findViewById<MaterialButton>(R.id.trips_merge).setOnClickListener {
+            if (!mergeSelectionMode) {
+                mergeSelectionMode = true
+                selectedForMerge.clear()
+                renderDay()
+            } else if (selectedForMerge.size >= 2) confirmMerge()
+            else {
+                mergeSelectionMode = false
+                selectedForMerge.clear()
+                renderDay()
+            }
         }
         findViewById<MaterialButton>(R.id.trips_day_next).setOnClickListener {
             shiftDay(1)
@@ -99,6 +113,21 @@ class TripsListActivity : AppCompatActivity() {
         }
 
         dayStartMs = startOfDay(System.currentTimeMillis())
+        // Rotation: restore the merge selection and the day on screen (onResume renders them).
+        if (savedInstanceState != null && savedInstanceState.containsKey(KEY_DAY)) {
+            dayStartMs = savedInstanceState.getLong(KEY_DAY)
+            didInitialDayPick = true
+            mergeSelectionMode = savedInstanceState.getBoolean(KEY_MERGE_MODE, false)
+            selectedForMerge.clear()
+            savedInstanceState.getStringArray(KEY_MERGE_IDS)?.let { selectedForMerge.addAll(it) }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putLong(KEY_DAY, dayStartMs)
+        outState.putBoolean(KEY_MERGE_MODE, mergeSelectionMode)
+        outState.putStringArray(KEY_MERGE_IDS, selectedForMerge.toTypedArray())
     }
 
     override fun onResume() {
@@ -130,6 +159,14 @@ class TripsListActivity : AppCompatActivity() {
         val dayTrips = allTrips.filter { it.start in dayStartMs until dayEnd }
             .sortedByDescending { it.start }
             .map { TripStore.get(this, it.id) ?: it }
+        findViewById<MaterialButton>(R.id.trips_merge).apply {
+            visibility = if (allTrips.size >= 2 || mergeSelectionMode) View.VISIBLE else View.GONE
+            text = when {
+                !mergeSelectionMode -> getString(R.string.trips_merge_select)
+                selectedForMerge.size >= 2 -> getString(R.string.trips_merge_action, selectedForMerge.size)
+                else -> getString(R.string.trips_merge_cancel)
+            }
+        }
 
         dayLabel.text = DAY_FMT.format(Date(dayStartMs))
         val today = startOfDay(System.currentTimeMillis())
@@ -191,10 +228,21 @@ class TripsListActivity : AppCompatActivity() {
             ).apply { topMargin = dp(10) }
             radius = dp(18).toFloat()
             setCardBackgroundColor(ContextCompat.getColor(this@TripsListActivity, R.color.surface))
+            if (trip.id in selectedForMerge) {
+                strokeWidth = dp(2)
+                strokeColor = ContextCompat.getColor(this@TripsListActivity, R.color.brand_orange)
+            }
             setContentPadding(dp(16), dp(14), dp(16), dp(14))
             isClickable = true
-            setOnClickListener { TripMapActivity.start(this@TripsListActivity, trip.id) }
-            setOnLongClickListener { confirmDelete(trip); true }
+            setOnClickListener {
+                if (mergeSelectionMode) {
+                    if (!trip.archivedByMerge && trip.mergedFromIds.isEmpty()) {
+                        if (!selectedForMerge.add(trip.id)) selectedForMerge.remove(trip.id)
+                        renderDay()
+                    }
+                } else TripMapActivity.start(this@TripsListActivity, trip.id)
+            }
+            setOnLongClickListener { if (!mergeSelectionMode) confirmDelete(trip); true }
         }
 
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -254,10 +302,10 @@ class TripsListActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(10) }
         }
-        stats.addView(stat(getString(R.string.trip_distance), trip.distanceText()))
+        stats.addView(stat(getString(R.string.trip_distance), trip.distanceText(Fmt.imperial(this))))
         stats.addView(stat(getString(R.string.trips_stat_time), trip.durationText()))
-        stats.addView(stat(getString(R.string.trips_stat_avg), "${trip.avgKmh} km/h"))
-        stats.addView(stat(getString(R.string.trips_stat_max), "${trip.maxKmh} km/h"))
+        stats.addView(stat(getString(R.string.trips_stat_avg), Fmt.speed(this, trip.avgKmh)))
+        stats.addView(stat(getString(R.string.trips_stat_max), Fmt.speed(this, trip.maxKmh)))
         col.addView(stats)
 
         val actions = LinearLayout(this).apply {
@@ -331,7 +379,7 @@ class TripsListActivity : AppCompatActivity() {
             else if (TripVideo.hasVideoAccess(this)) {
                 val n = TripVideo.quickClipCount(this, trip)
                 if (n > 0) runOnUiThread {
-                    videoBtn.text = getString(R.string.tv_button_clips, n)
+                    videoBtn.text = resources.getQuantityString(R.plurals.tv_button_clips, n, n)
                     videoBtn.strokeColor = android.content.res.ColorStateList.valueOf(ContextCompat.getColor(this, R.color.brand_gold))
                     videoBtn.setTextColor(ContextCompat.getColor(this, R.color.brand_gold))
                 }
@@ -339,6 +387,13 @@ class TripsListActivity : AppCompatActivity() {
         }
         col.addView(actions)
         col.addView(videoBtn)
+
+        if (trip.mergedFromIds.isNotEmpty()) {
+            col.addView(MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                text = getString(R.string.trips_merge_restore)
+                setOnClickListener { confirmUnmerge(trip) }
+            })
+        }
 
         card.addView(col)
         return card
@@ -388,12 +443,26 @@ class TripsListActivity : AppCompatActivity() {
         return box
     }
 
+    /** Size of a picked document in bytes, or 0 if the provider does not say. */
+    private fun fileSize(uri: android.net.Uri): Long = try {
+        contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)?.use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else 0L
+        } ?: 0L
+    } catch (_: Exception) { 0L }
+
     /** v2.3: 📥 import a ride from a GPX file (any app's export, or a ride rebuilt from Google Timeline). */
     private val importLauncher = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@registerForActivityResult
         val app = applicationContext
         Thread({
             val msg: String = try {
+                // A whole Google Timeline export can be hundreds of MB: reading it into one String ran
+                // the app out of memory (2.3: 5 crashes on 4 Nov with a 194 MB file). Refuse big files.
+                val size = fileSize(uri)
+                if (size > MAX_IMPORT_BYTES) {
+                    LogBus.log("[trip] GPX import refused: ${size / 1_048_576} MB")
+                    throw IllegalArgumentException("> ${MAX_IMPORT_BYTES / 1_048_576} MB")
+                }
                 val text = contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
                 val imp = TripGpx.fromXml(text)
                 when {
@@ -412,12 +481,15 @@ class TripsListActivity : AppCompatActivity() {
                             dayStartMs = startOfDay(t.start)
                             renderDay()
                         }
-                        getString(R.string.trips_import_done, t.distanceText())
+                        getString(R.string.trips_import_done, t.distanceText(Fmt.imperial(this)))
                     }
                 }
             } catch (e: Exception) {
                 LogBus.log("[trip] GPX import failed: $e")
                 getString(R.string.trips_import_failed, e.message ?: e.toString())
+            } catch (e: OutOfMemoryError) {
+                LogBus.log("[trip] GPX import ran out of memory")
+                getString(R.string.trips_import_failed, "> ${MAX_IMPORT_BYTES / 1_048_576} MB")
             }
             runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
         }, "trip-import").start()
@@ -426,7 +498,7 @@ class TripsListActivity : AppCompatActivity() {
     private fun confirmDelete(trip: Trip) {
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.trips_delete_trip_title)
-            .setMessage("${trip.dateText()} · ${trip.distanceText()}")
+            .setMessage("${trip.dateText()} · ${trip.distanceText(Fmt.imperial(this))}")
             .setPositiveButton(R.string.trips_delete) { _, _ ->
                 TripStore.delete(this, trip.id)
                 allTrips = TripStore.summaries(this)
@@ -436,9 +508,61 @@ class TripsListActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun confirmMerge() {
+        val chosen = allTrips.filter { it.id in selectedForMerge }.sortedBy { it.start }
+        if (chosen.size < 2) return
+        val km = chosen.sumOf { it.distanceKm }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.trips_merge_title)
+            .setMessage(getString(R.string.trips_merge_confirm, chosen.size, Fmt.distance(this, km * 1000.0, 2)))
+            .setPositiveButton(getString(R.string.trips_merge_action, chosen.size), null)
+            .setNegativeButton(R.string.dash_cancel, null)
+            .create().also { dialog ->
+                dialog.setOnShowListener {
+                    dialog.getButton(-1).setOnClickListener {
+                        Thread {
+                            val merged = TripStore.merge(applicationContext, chosen.map { it.id })
+                            runOnUiThread {
+                                if (merged == null) Toast.makeText(this, R.string.trips_merge_failed, Toast.LENGTH_LONG).show()
+                                else {
+                                    mergeSelectionMode = false
+                                    selectedForMerge.clear()
+                                    allTrips = TripStore.summaries(this)
+                                    dayStartMs = startOfDay(merged.start)
+                                    renderDay()
+                                    Toast.makeText(this, R.string.trips_merge_done, Toast.LENGTH_LONG).show()
+                                }
+                                dialog.dismiss()
+                            }
+                        }.start()
+                    }
+                }
+                dialog.show()
+            }
+    }
+
+    private fun confirmUnmerge(trip: Trip) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.trips_merge_restore)
+            .setMessage(R.string.trips_merge_restore_confirm)
+            .setPositiveButton(R.string.trips_merge_restore) { _, _ ->
+                Thread {
+                    TripStore.unmerge(applicationContext, trip.id)
+                    runOnUiThread { allTrips = TripStore.summaries(this); renderDay() }
+                }.start()
+            }
+            .setNegativeButton(R.string.dash_cancel, null)
+            .show()
+    }
+
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     companion object {
+        /** Largest GPX we import in one piece (~30 MB ≈ a few hundred thousand points). */
+        private const val MAX_IMPORT_BYTES = 30L * 1_048_576
+        private const val KEY_DAY = "trips_day_start"
+        private const val KEY_MERGE_MODE = "trips_merge_mode"
+        private const val KEY_MERGE_IDS = "trips_merge_ids"
         private val DAY_FMT = SimpleDateFormat("EEE d MMM yyyy", Locale.getDefault())
 
         fun start(ctx: Context) {

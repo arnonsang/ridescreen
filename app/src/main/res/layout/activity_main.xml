@@ -115,17 +115,6 @@
                             android:textSize="11sp"
                             tools:text="v2.0.18" />
                     </LinearLayout>
-
-                    <ImageButton
-                        android:id="@+id/btn_hero_menu"
-                        android:layout_width="48dp"
-                        android:layout_height="48dp"
-                        android:background="@drawable/bg_round_glass"
-                        android:contentDescription="@string/main_settings_desc"
-                        android:padding="12dp"
-                        android:scaleType="fitCenter"
-                        android:src="@drawable/ic_settings"
-                        app:tint="@color/text_primary" />
                 </LinearLayout>
 
                 <LinearLayout
@@ -152,6 +141,7 @@
                         android:id="@+id/hero_sub"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:ellipsize="end"
                         android:maxLines="1"
                         android:textColor="#E6F4F5F7"
                         android:textSize="13sp"
@@ -397,6 +387,35 @@
                         android:textSize="14sp" />
                 </LinearLayout>
 
+                <!-- v2.4: unlock / lock / seat / fuel cap from the keyless box; shown once the PKE code and McuID are set. -->
+                <LinearLayout
+                    android:id="@+id/pke_actions_card"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:background="@drawable/bg_stat_tile"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="6dp"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/pke_act_unlock"
+                        style="@style/PkeAction" />
+
+                    <TextView
+                        android:id="@+id/pke_act_lock"
+                        style="@style/PkeAction" />
+
+                    <TextView
+                        android:id="@+id/pke_act_seat"
+                        style="@style/PkeAction" />
+
+                    <TextView
+                        android:id="@+id/pke_act_fuel"
+                        style="@style/PkeAction" />
+                </LinearLayout>
+
                 <!-- Android Auto's head unit server isn't running (RideScreen AA v2). -->
                 <com.google.android.material.card.MaterialCardView
                     android:id="@+id/hus_banner"
@@ -455,6 +474,81 @@
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
+                <!-- 2.6: the dashboard, one tap from Home (connected or not): preview of the chosen style,
+                     show / hide on the dash, and the style picker. Filled in by MainActivity.renderDashCard(). -->
+                <LinearLayout
+                    android:id="@+id/dash_card"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:background="@drawable/bg_stat_tile"
+                    android:baselineAligned="false"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:padding="12dp">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1.1"
+                        android:orientation="vertical">
+
+                        <ImageView
+                            android:id="@+id/dash_card_preview"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:adjustViewBounds="true"
+                            android:contentDescription="@string/home_dash_title"
+                            android:scaleType="fitCenter" />
+
+                        <TextView
+                            android:id="@+id/dash_card_style_name"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:ellipsize="end"
+                            android:gravity="center_horizontal"
+                            android:maxLines="1"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="12dp"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:id="@+id/dash_card_title"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="@string/home_dash_title"
+                            android:textColor="@color/text_primary"
+                            android:textSize="16sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/dash_card_sub"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:maxLines="2"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="12sp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/dash_card_options"
+                            style="@style/Widget.OpenCfMoto.Segment"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:text="@string/home_dash_options"
+                            android:textSize="13sp" />
+                    </LinearLayout>
+                </LinearLayout>
+
                 <!-- Connected: what you use while riding. Tiles are filled in by MainActivity.setupHomeTiles(). -->
                 <LinearLayout
                     android:id="@+id/live_section"
@@ -498,6 +592,7 @@
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
                             android:hint="@string/main_search_a_place_or_address"
+                            android:ellipsize="end"
                             android:imeOptions="actionGo"
                             android:inputType="textPostalAddress"
                             android:maxLines="1"
@@ -608,8 +703,9 @@
                     </LinearLayout>
                 </LinearLayout>
 
-                <!-- Six shortcuts, each with a live detail line (both states). -->
+                <!-- Six shortcuts, each with a live detail line (both states). 2.6: hidden, they live in the tabs. -->
                 <LinearLayout
+                    android:visibility="gone"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="12dp"
@@ -622,6 +718,7 @@
                 </LinearLayout>
 
                 <LinearLayout
+                    android:visibility="gone"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"

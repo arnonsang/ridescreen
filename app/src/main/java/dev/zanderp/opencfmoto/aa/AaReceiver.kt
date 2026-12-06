@@ -223,6 +223,7 @@ class AaReceiver(
         }
         transport = t
         AaVideoBridge.aaSessionLive = true
+        AaSelfMode.reachedUs = true
         AaVideoBridge.aaSessionSeen = true
         AaVideoBridge.aaDecoding = false
         steadyVideoFired = false; slowVideoSeconds = 0

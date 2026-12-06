@@ -35,12 +35,24 @@ object AaSelfMode {
     /** Bumps when a new trigger starts so stale escalate callbacks exit. */
     private val triggerGeneration = AtomicInteger(0)
 
+    /** Android Auto was woken since the last Stop. */
+    @Volatile var poked = false
+        private set
+    /** Android Auto actually reached us since the last Stop (then Stop's ByeBye ends it cleanly). */
+    @Volatile var reachedUs = false
+
+    /** True when Android Auto was woken but never connected: it may now sit on "Connecting…". */
+    fun likelyStuck(): Boolean = poked && !reachedUs
+
+    fun resetRun() { poked = false; reachedUs = false }
+
     fun trigger(context: Context, port: Int = AaReceiver.PORT, log: (String) -> Unit) {
         // Additive safety: never poke gearhead again if AAP is already up.
         if (sessionLive()) {
             log("[AA] self-mode skip — session already live/decoding")
             return
         }
+        poked = true
 
         val app = context.applicationContext
         val gen = triggerGeneration.incrementAndGet()

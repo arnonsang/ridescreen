@@ -8,8 +8,8 @@
     <!-- Help: Android Auto left on "Connecting…". -->
     <string name="help_aa_stuck">Android Auto stuck on \"Connecting…\"?</string>
     <string name="aa_stuck_title">Android Auto still says \"Connecting…\"</string>
-    <string name="aa_stuck_body">RideScreen now tells Android Auto when a session ends, so this should no longer happen after Stop or when the bike switches off.\n\nIf Android Auto is already stuck, only a force stop clears it: tap the button below, then \"Force stop\". Start its head unit server again before the next ride.</string>
-    <string name="aa_stuck_open">Stop RideScreen and open Android Auto</string>
+    <string name="aa_stuck_body">This is Android Auto\'s own notification. It stays when Android Auto was woken but never reached ZTDash (its head unit server didn\'t answer).\n\nNo need to restart the phone: tap the button below, then \"Force stop\". Start its head unit server again before the next ride.</string>
+    <string name="aa_stuck_open">Stop ZTDash and open Android Auto</string>
 
     <!-- Ride screen: the app's own dash layouts. -->
     <string name="ride_entry">Dash screen</string>
@@ -64,4 +64,7 @@
     <string name="parked_tile_h">%1$d h ago · tap to walk</string>
     <string name="parked_tile_d">%1$d days ago</string>
     <string name="parked_tile_none_toast">No spot saved yet. ZTDash saves where the bike is each time you stop or the bike switches off.</string>
+    <string name="aa_clear_snack">Android Auto still \"Connecting…\"? Force stop clears it, no restart needed.</string>
+    <string name="aa_clear_snack_action">Clear it</string>
+    <string name="aa_clear_toast">Tap \"Force stop\", then OK</string>
 </resources>

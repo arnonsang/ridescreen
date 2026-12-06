@@ -2671,6 +2671,40 @@ class MainActivity : AppCompatActivity() {
         try { DashClockBle.stop() } catch (_: Exception) {}
         try { BikeWifi.releaseSession(this, ::log) } catch (e: Exception) { log("wifi leave: $e") }
         ConnectionState.set(Phase.STOPPED, "")
+        offerAaClearIfStuck()
+    }
+
+    /**
+     * Android Auto was woken but never reached us (head unit server not answering): it then keeps
+     * its own "Connecting to Android Auto" notification until it is force-stopped. Try to close it
+     * in the background, and offer the one-tap way to its Force stop button.
+     */
+    private fun offerAaClearIfStuck() {
+        val stuck = dev.zanderp.opencfmoto.aa.AaSelfMode.likelyStuck()
+        dev.zanderp.opencfmoto.aa.AaSelfMode.resetRun()
+        if (!stuck) return
+        log("→ Android Auto was woken but never connected — clearing its Connecting notice")
+        try {
+            (getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager)
+                .killBackgroundProcesses("com.google.android.projection.gearhead")
+        } catch (_: Exception) {}
+        val root = findViewById<View>(android.R.id.content) ?: return
+        com.google.android.material.snackbar.Snackbar
+            .make(root, R.string.aa_clear_snack, 12_000)
+            .setAction(R.string.aa_clear_snack_action) {
+                try {
+                    startActivity(
+                        Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:com.google.android.projection.gearhead"))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                    Toast.makeText(this, R.string.aa_clear_toast, Toast.LENGTH_LONG).show()
+                } catch (_: Exception) {
+                    Toast.makeText(this, R.string.open_failed, Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setAnchorView(R.id.btn_connect)
+            .show()
     }
 
     /**

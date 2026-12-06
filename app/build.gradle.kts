@@ -111,6 +111,9 @@ android {
             signingConfig = signingConfigs.getByName("debugRelease")
         }
     }
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
@@ -156,6 +159,9 @@ dependencies {
     "playImplementation"("com.android.billingclient:billing:8.0.0")
     testImplementation(libs.junit)
     testImplementation("org.json:json:20240303") // real org.json for JVM unit tests (Android's is a stub)
+    // Off-device renders of the ride screens (RideScreenRenderTest); test classpath only.
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.test:core:1.6.1")
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(libs.androidx.junit)
 }

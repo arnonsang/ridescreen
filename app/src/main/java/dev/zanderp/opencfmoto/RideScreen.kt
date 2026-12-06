@@ -32,6 +32,17 @@ object RideScreen {
         COMMUTE("commute", "Commute"),
         TRIP("trip", "Trip computer"),
         NIGHT("night", "Night"),
+        // Concept dashes (drawn by ConceptDash, own colours; a custom accent still applies).
+        TRACK("c_track", "Track"),
+        HYPER("c_hyper", "Hyper"),
+        ROAD("c_road", "Road info", mapWindow = true),
+        SWEEP("c_sweep", "Sweep"),
+        TELEMETRY("c_telemetry", "Telemetry"),
+        TRISECTOR("c_tri", "Tri-sector"),
+        CYBER("c_cyber", "Cyber"),
+        MINIMAL("c_minimal", "Minimal"),
+        STEALTH("c_stealth", "Stealth", mapWindow = true),
+        ALERT("c_alert", "Alert"),
     }
 
     /** Colour sets. [light] themes use dark ink and softer shadows. */
@@ -177,6 +188,8 @@ object RideData {
     @Volatile var descentM = 0.0
     /** Forecast rain per 15-minute slot starting now, mm. */
     @Volatile var rainSlots: DoubleArray? = null
+    /** Lap timer state while it is armed (track layouts), else null. */
+    @Volatile var lap: LapTimer.Hud? = null
     private var altRef: Double? = null
 
     /** Bumped whenever something changes, so the view only redraws when needed. */

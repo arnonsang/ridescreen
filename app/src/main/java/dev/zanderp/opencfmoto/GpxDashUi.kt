@@ -2373,6 +2373,7 @@ class GpxDashUi(
                 chipSpeed.text = GpxNav.formatSpeed(speedKmhEarly, units)
                 chipSpeedUnit?.text = GpxNav.speedUnitLabel(units)
                 rideStats.onLocation(loc.latitude, loc.longitude, loc.speed)
+                RideData.lap = lapTimer.hud(System.currentTimeMillis()).takeIf { it.on }
                 if (lapTimer.onFix(loc.latitude, loc.longitude, loc.time.takeIf { it > 0L }
                         ?: System.currentTimeMillis())
                 ) {

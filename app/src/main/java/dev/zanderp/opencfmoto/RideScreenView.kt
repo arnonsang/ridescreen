@@ -123,7 +123,7 @@ class RideScreenView @JvmOverloads constructor(
 
     // ---- values -------------------------------------------------------------------------------
 
-    private class V(
+    internal class V(
         val speed: Int, val heading: Float?, val alt: Int?, val acc: Int?,
         val tripKm: String, val tripMin: String, val max: Int, val avg: Int, var limit: Int?,
         val cue: String?, val cueDist: String?, val street: String?,
@@ -420,7 +420,7 @@ class RideScreenView @JvmOverloads constructor(
     private fun holeFor(p: RideScreen.Preset): RectF? = when (p) {
         RideScreen.Preset.HUB -> hubHole
         RideScreen.Preset.TOURER -> tourerHole
-        else -> null
+        else -> ConceptDash.hole(p)
     }
 
     /** Stand-in for the live map in a preview, and the frame around the real one. */
@@ -826,6 +826,8 @@ class RideScreenView @JvmOverloads constructor(
             RideScreen.Preset.COMMUTE -> drawCommute(canvas, v)
             RideScreen.Preset.TRIP -> drawTrip(canvas, v)
             RideScreen.Preset.NIGHT -> drawNight(canvas, v)
+            else -> concept.draw(canvas, preset, v, demo, clock(), holeFor(preset),
+                RideScreen.customAccent(context), RideScreen.alertMargin(context))
         }
         if (!demo && night && RideScreen.nightDim(context) && preset != RideScreen.Preset.NIGHT) {
             // After sunset: take the whole screen down a notch so it doesn't glare.
@@ -849,6 +851,8 @@ class RideScreenView @JvmOverloads constructor(
     fun refresh() {
         if (RideData.revision != lastSeenRev) invalidate() else postInvalidateOnAnimation()
     }
+
+    private val concept by lazy { ConceptDash(num, body) }
 
     companion object {
         const val DW = 1024f

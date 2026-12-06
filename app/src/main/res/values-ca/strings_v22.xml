@@ -15,8 +15,8 @@
     <string name="crash_close">Tanca</string>
     <string name="crash_sms_someone">El motorista</string>
     <string name="crash_sms_no_location">ubicació desconeguda</string>
-    <string name="crash_sms_body">🆘 RideScreen 368: %1$s pot haver patit una caiguda amb moto i no respon des de fa %2$d s. Ubicació: %3$s (%4$s). Missatge automàtic.</string>
-    <string name="crash_sms_followup">🆘 RideScreen 368, actualització: %1$s encara no respon (primer avís després de %2$d s). Ubicació ara: %3$s (%4$s). Missatge automàtic.</string>
+    <string name="crash_sms_body">🆘 ZTDash: %1$s pot haver patit una caiguda amb moto i no respon des de fa %2$d s. Ubicació: %3$s (%4$s). Missatge automàtic.</string>
+    <string name="crash_sms_followup">🆘 ZTDash, actualització: %1$s encara no respon (primer avís després de %2$d s). Ubicació ara: %3$s (%4$s). Missatge automàtic.</string>
     <string name="crash_sms_test_prefix">[PROVA, ignora-ho]</string>
     <string name="crash_title">Detector de caigudes (experimental)</string>
     <string name="crash_how">Mentre vas amb moto, el mòbil vigila si hi ha un cop fort i després la moto i el mòbil es queden quiets. Llavors sona una alarma de 60 s al mòbil i al rellotge. Si ningú prem «Estic bé», envia un SMS a fins a 3 contactes amb un enllaç al mapa d\'on ets, i un altre 5 minuts després. Mai no truca a emergències pel seu compte.</string>
@@ -77,7 +77,7 @@
     <string name="tv_speed_fast">Ràpid ×4 (sense so)</string>
     <string name="tv_make">Crea el vídeo</string>
     <string name="tv_making">Creant el vídeo… pots sortir d\'aquesta pantalla: t\'avisaré amb una notificació quan estigui llest.</string>
-    <string name="tv_done">Fet: desat a Pel·lícules/RideScreen 368</string>
+    <string name="tv_done">Fet: desat a Pel·lícules/ZTDash</string>
     <string name="tv_save_failed">El vídeo s\'ha creat però no s\'ha pogut desar a la galeria.</string>
     <string name="tv_failed">No s\'ha pogut crear el vídeo (%1$s).</string>
     <string name="tv_open">Mira\'l</string>
@@ -100,8 +100,6 @@
     <string name="crash_simulate_delayed_toast">Bloqueja el mòbil ara: l\'alarma de prova saltarà d\'aquí a %1$d s</string>
     <!-- v2.2 home (proposal A) -->
     <string name="home_tile_trips">Viatges</string>
-    <string name="home_tile_fuel">Benzineres</string>
-    <string name="home_tile_fuel_sub">SP95 a prop</string>
     <string name="home_tile_maint">Manteniment</string>
     <string name="home_tile_tl">Semàfors</string>
     <string name="home_tile_live">Ruta en directe</string>
@@ -128,7 +126,7 @@
         <item quantity="other">%1$d avui</item>
     </plurals>
     <string name="bt_trigger_wifi_off_title">%1$s engegada, però la Wi‑Fi del mòbil està apagada</string>
-    <string name="bt_trigger_wifi_off_text">Toca per activar la Wi‑Fi: RideScreen 368 connectarà sola.</string>
+    <string name="bt_trigger_wifi_off_text">Toca per activar la Wi‑Fi: ZTDash connectarà sola.</string>
     <string name="help_update_watch">⌚ Actualitza l\'app del rellotge</string>
     <string name="wear_update_title">Actualitza l\'app del rellotge</string>
     <string name="wear_update_body">El mòbil envia l\'app nova al rellotge per Bluetooth i tu confirmes la instal·lació al rellotge. El rellotge ha d\'estar connectat i tenir RideScreen AA 2.2 o posterior (les versions anteriors s\'han d\'instal·lar a mà una última vegada).</string>

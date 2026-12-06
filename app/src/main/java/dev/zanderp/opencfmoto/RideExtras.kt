@@ -41,7 +41,8 @@ object RideExtras {
         try { PaxLink.onSession(app, active) } catch (_: Exception) {}
         if (active) {
             try { Maintenance.checkDue(app) } catch (_: Exception) {}
-            Parking.clear(app)
+            // Keep the last spot until the next stop replaces it; only the old photo goes.
+            Parking.deletePhoto(app)
             if (rain(app)) RainCheck.runSoon(app)
         } else if (parking(app)) {
             Parking.saveNow(app)
@@ -90,12 +91,27 @@ object Parking {
         )
     }
 
+    /** A fix older than this is only used when the phone can't get a fresh one. */
+    private const val FALLBACK_FIX_AGE_MS = 30 * 60_000L
+    private const val FRESH_FIX_WAIT_MS = 25_000L
+
+    /**
+     * Saves where the bike is now. Uses a fix from the last 3 min when there is one; otherwise asks
+     * GPS for a fresh fix (up to 25 s) and, failing that, the newest fix from the last 30 min.
+     */
     fun saveNow(ctx: Context) {
-        val loc = RideExtras.lastLocation(ctx, MAX_FIX_AGE_MS)
-        if (loc == null) {
-            LogBus.log("[PARK] no recent GPS fix — parking spot not saved")
-            return
+        val app = ctx.applicationContext
+        val recent = RideExtras.lastLocation(app, MAX_FIX_AGE_MS)
+        if (recent != null) { store(app, recent); return }
+        LogBus.log("[PARK] no recent fix — asking GPS for a fresh one")
+        requestFreshFix(app) { fresh ->
+            val loc = fresh ?: RideExtras.lastLocation(app, FALLBACK_FIX_AGE_MS)
+            if (loc == null) LogBus.log("[PARK] no GPS fix — parking spot not saved")
+            else store(app, loc)
         }
+    }
+
+    private fun store(ctx: Context, loc: Location) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putLong("lat", java.lang.Double.doubleToRawLongBits(loc.latitude))
             .putLong("lon", java.lang.Double.doubleToRawLongBits(loc.longitude))
@@ -104,6 +120,39 @@ object Parking {
             .apply()
         LogBus.log("[PARK] saved (±${if (loc.hasAccuracy()) loc.accuracy.toInt() else -1} m)")
         changed(ctx)
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun requestFreshFix(ctx: Context, done: (Location?) -> Unit) {
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        var finished = false
+        fun finish(l: Location?) { if (!finished) { finished = true; done(l) } }
+        val granted = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        if (!granted || lm == null) { finish(null); return }
+        val provider = when {
+            lm.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
+            lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
+            else -> { finish(null); return }
+        }
+        val listener = object : android.location.LocationListener {
+            override fun onLocationChanged(location: Location) {
+                try { lm.removeUpdates(this) } catch (_: Exception) {}
+                main.post { finish(location) }
+            }
+            @Deprecated("Deprecated in Java")
+            override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
+            override fun onProviderEnabled(provider: String) {}
+            override fun onProviderDisabled(provider: String) {}
+        }
+        try {
+            lm.requestLocationUpdates(provider, 0L, 0f, listener, android.os.Looper.getMainLooper())
+        } catch (e: Exception) { finish(null); return }
+        main.postDelayed({
+            try { lm.removeUpdates(listener) } catch (_: Exception) {}
+            finish(null)
+        }, FRESH_FIX_WAIT_MS)
     }
 
     fun clear(ctx: Context) {

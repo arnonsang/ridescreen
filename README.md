@@ -1,8 +1,8 @@
-# RideScreen 368 — personal fork
+# ZTDash — personal fork
 
 Wireless **Android Auto** on a motorbike's EasyConn / Carbit dash, plus the app's own **ride screens** for the dash: instrument layouts you can switch to instead of Android Auto.
 
-This is a personal fork named **RideScreen 368**, set up for a **Zontes 368K** (gold speedometer icon). It is built on two projects, and almost all of the app is their work:
+This is a personal fork named **ZTDash**, set up for a **Zontes 368K** (gold speedometer icon). It is built on two projects, and almost all of the app is their work:
 
 | Project | Author | What it is |
 |---|---|---|

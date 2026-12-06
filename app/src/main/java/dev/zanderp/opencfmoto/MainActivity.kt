@@ -504,7 +504,7 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT < 37) return true
         if (ContextCompat.checkSelfPermission(this, PERM_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED) return true
         if (localNetAsked) {
-            log("→ local network access NOT allowed — the dash will not answer (Settings → Apps → RideScreen 368 → Permissions → Nearby devices)")
+            log("→ local network access NOT allowed — the dash will not answer (Settings → Apps → ZTDash → Permissions → Nearby devices)")
             return true
         }
         localNetAsked = true
@@ -1018,7 +1018,11 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.btn_check_update).setOnClickListener { checkUpdateManual() }
         findViewById<View>(R.id.btn_problem_report).setOnClickListener { reportProblem() }
         findViewById<View>(R.id.btn_donate).setOnClickListener { Support.open(this) }
-        findViewById<View>(R.id.btn_fuel)?.setOnClickListener { FuelActivity.start(this) }
+        findViewById<View>(R.id.btn_where_parked)?.setOnClickListener {
+            val spot = Parking.get(this)
+            if (spot == null) Toast.makeText(this, R.string.parked_tile_none_toast, Toast.LENGTH_LONG).show()
+            else try { startActivity(Parking.walkIntent(spot)) } catch (_: Exception) {}
+        }
         findViewById<View>(R.id.btn_help)?.setOnClickListener {
             HelpMenu.show(this, shareLogs = { shareLog() }, reportProblem = { reportProblem() }, extras = helpExtras())
         }
@@ -1533,9 +1537,21 @@ class MainActivity : AppCompatActivity() {
         tile.sub.visibility = if (sub.isNullOrBlank()) View.GONE else View.VISIBLE
     }
 
+    /** "2 h ago" under the Parked tile, or a hint that it fills itself in. */
+    private fun parkedTileSub(): String {
+        val spot = Parking.get(this) ?: return getString(R.string.parked_tile_none)
+        val mins = ((System.currentTimeMillis() - spot.time) / 60_000L).coerceAtLeast(0)
+        return when {
+            mins < 1 -> getString(R.string.parked_tile_now)
+            mins < 60 -> getString(R.string.parked_tile_min, mins.toInt())
+            mins < 48 * 60 -> getString(R.string.parked_tile_h, (mins / 60).toInt())
+            else -> getString(R.string.parked_tile_d, (mins / 1440).toInt())
+        }
+    }
+
     private fun setupHomeTiles() {
         buildTile(R.id.btn_trips_list, R.drawable.ic_ride, 0xFF5B8DEF.toInt(), getString(R.string.home_tile_trips))
-        buildTile(R.id.btn_fuel, R.drawable.ic_tile_fuel, 0xFFE5774E.toInt(), getString(R.string.home_tile_fuel), getString(R.string.home_tile_fuel_sub))
+        buildTile(R.id.btn_where_parked, R.drawable.ic_tile_pin, 0xFFE5774E.toInt(), getString(R.string.parked_tile), parkedTileSub())
         buildTile(R.id.btn_maint, R.drawable.ic_tile_wrench, 0xFF4FB6A6.toInt(), getString(R.string.home_tile_maint))
         buildTile(R.id.btn_traffic_lights, R.drawable.ic_tile_lights, 0xFFE05A5A.toInt(), getString(R.string.home_tile_tl))
         buildTile(R.id.btn_live, R.drawable.ic_tile_live, 0xFF5FD07A.toInt(), getString(R.string.home_tile_live))
@@ -1783,6 +1799,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<View?>(R.id.btn_maint)?.setOnClickListener { MaintenanceActivity.start(this) }
         val s = try { Maintenance.mostUrgent(this) } catch (_: Exception) { null }
         setTileSub(R.id.btn_maint, s?.let { "${it.task.name}: ${Maintenance.statusText(this, it)}" })
+        setTileSub(R.id.btn_where_parked, parkedTileSub())
         val all = try { TripStore.summaries(this) } catch (_: Exception) { emptyList() }
         val trips = all.count { android.text.format.DateUtils.isToday(it.start) }
         // v2.3 · current streak (🔥 N days in a row), from 2 days on.
@@ -2751,7 +2768,7 @@ class MainActivity : AppCompatActivity() {
 
             val send = Intent(if (uris.size > 1) Intent.ACTION_SEND_MULTIPLE else Intent.ACTION_SEND).apply {
                 type = if (uris.size > 1) "*/*" else "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, "RideScreen 368 log $stamp")
+                putExtra(Intent.EXTRA_SUBJECT, "ZTDash log $stamp")
                 if (uris.size > 1) putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
                 else putExtra(Intent.EXTRA_STREAM, uris[0])
                 // Some apps (Claude among them) only read the shared file through ClipData; without it

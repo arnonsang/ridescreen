@@ -161,7 +161,7 @@ class RideTileService : TileService() {
                 "${RideGlance.km(s.distanceM)} km",
                 "${RideGlance.duration(s.movingMs)} · ${getString(R.string.pill_avg, s.avgKmh.toInt())}",
             )
-            else -> Triple("RideScreen 368", "—", getString(R.string.tile_no_data))
+            else -> Triple("ZTDash", "—", getString(R.string.tile_no_data))
         }
         val launch = ActionBuilders.LaunchAction.Builder()
             .setAndroidActivity(

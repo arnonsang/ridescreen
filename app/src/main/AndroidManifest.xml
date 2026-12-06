@@ -129,9 +129,6 @@
             android:name=".TrophiesActivity"
             android:exported="false" />
         <activity
-            android:name=".FuelActivity"
-            android:exported="false" />
-        <activity
             android:name=".TripMapActivity"
             android:exported="false" />
         <activity

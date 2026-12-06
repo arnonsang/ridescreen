@@ -30,10 +30,10 @@ jobs:
         include:
           - module: app
             label: Phone
-            file: RideScreen-368-phone
+            file: ZTDash-phone
           - module: wear
             label: Watch
-            file: RideScreen-368-watch-WearOS
+            file: ZTDash-watch-WearOS
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4

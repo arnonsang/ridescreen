@@ -57,4 +57,11 @@
     <string name="nav_screen">Screen</string>
     <string name="nav_garage">Garage</string>
     <string name="nav_setup">Setup</string>
+    <string name="parked_tile">Parked</string>
+    <string name="parked_tile_none">saved when you stop</string>
+    <string name="parked_tile_now">just now · tap to walk</string>
+    <string name="parked_tile_min">%1$d min ago · tap to walk</string>
+    <string name="parked_tile_h">%1$d h ago · tap to walk</string>
+    <string name="parked_tile_d">%1$d days ago</string>
+    <string name="parked_tile_none_toast">No spot saved yet. ZTDash saves where the bike is each time you stop or the bike switches off.</string>
 </resources>
